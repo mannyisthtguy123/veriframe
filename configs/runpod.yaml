@@ -1,0 +1,19 @@
+ollama_url: http://127.0.0.1:11434
+comfy_url: http://127.0.0.1:8188
+max_parallel_workers: 8
+
+models:
+  scriptwriter: qwen3.8:27b
+  director: qwen3.8:27b
+  critic_vlm: qwen3-vl:32b
+  tts: qwen3-tts-1.7b
+  image_gen: qwen-image-2512-fp8
+  video_workhorse: ltx-2.5-fast
+  video_hero: wan2.2-i2v-a14b
+
+render:
+  width: 1280
+  height: 720
+  fps: 24
+  max_attempts_per_defect: 2
+  pass_score_threshold: 0.85

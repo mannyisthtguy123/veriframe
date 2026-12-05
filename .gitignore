@@ -1,0 +1,22 @@
+# Heavy assets & runtime data (mapped to /workspace on RunPod)
+workspace/
+*.db
+*.db-journal
+*.db-wal
+*.safetensors
+*.ckpt
+*.gguf
+*.mp4
+*.wav
+*.png
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.env

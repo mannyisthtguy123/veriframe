@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import random
+import uuid
+from pathlib import Path
+from typing import Any
+import httpx
+
+from veriframe.config import RunPodConfig
+from veriframe.schema import ShotSpec
+
+
+def _inject_placeholders(node: Any, replacements: dict[str, Any]) -> Any:
+    """Recursively substitute __KEY__ tokens while preserving int/float JSON types."""
+    if isinstance(node, dict):
+        return {k: _inject_placeholders(v, replacements) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_inject_placeholders(item, replacements) for item in node]
+    if isinstance(node, str):
+        if node in replacements:
+            return replacements[node]
+        out = node
+        for key, val in replacements.items():
+            if key in out:
+                out = out.replace(key, str(val))
+        return out
+    return node
+
+
+class ComfyWorkerPool:
+    """Async ComfyUI client supporting parallel RunPod endpoints and workflow templates."""
+
+    def __init__(
+        self,
+        cfg: RunPodConfig,
+        worker_urls: list[str] | None = None,
+        workflows_dir: str | Path = "workflows",
+    ) -> None:
+        self.cfg = cfg
+        self.urls = [u.rstrip("/") for u in (worker_urls or [cfg.comfy_url])]
+        self.workflows_dir = Path(workflows_dir)
+        self._sem = asyncio.Semaphore(cfg.max_parallel_workers)
+        self._rr_index = 0
+        self._client_id = str(uuid.uuid4())
+
+    def _next_url(self) -> str:
+        url = self.urls[self._rr_index % len(self.urls)]
+        self._rr_index += 1
+        return url
+
+    def _load_workflow(self, filename: str) -> dict[str, Any]:
+        path = self.workflows_dir / filename
+        if not path.exists():
+            raise FileNotFoundError(f"ComfyUI workflow template missing: {path}")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    async def _upload_image(
+        self, client: httpx.AsyncClient, base_url: str, local_path: str | Path
+    ) -> str:
+        path = Path(local_path)
+        with path.open("rb") as f:
+            files = {"image": (path.name, f, "image/png")}
+            data = {"overwrite": "true"}
+            resp = await client.post(f"{base_url}/upload/image", files=files, data=data)
+            resp.raise_for_status()
+            return resp.json()["name"]
+
+    async def _run_graph(
+        self,
+        workflow: dict[str, Any],
+        output_path: str | Path,
+        poll_interval: float = 0.75,
+        timeout_sec: float = 600.0,
+    ) -> Path:
+        async with self._sem:
+            base_url = self._next_url()
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                res = await client.post(
+                    f"{base_url}/prompt",
+                    json={"prompt": workflow, "client_id": self._client_id},
+                )
+                res.raise_for_status()
+                prompt_id = res.json()["prompt_id"]
+
+                elapsed = 0.0
+                history_entry: dict[str, Any] | None = None
+                while elapsed < timeout_sec:
+                    await asyncio.sleep(poll_interval)
+                    elapsed += poll_interval
+                    hist_res = await client.get(f"{base_url}/history/{prompt_id}")
+                    hist_res.raise_for_status()
+                    payload = hist_res.json()
+                    if prompt_id in payload:
+                        history_entry = payload[prompt_id]
+                        break
+
+                if history_entry is None:
+                    raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
+
+                # Locate first generated image or video artifact in node outputs
+                artifact: dict[str, str] | None = None
+                for node_out in history_entry.get("outputs", {}).values():
+                    for media_key in ("gifs", "videos", "images"):
+                        items = node_out.get(media_key)
+                        if items:
+                            artifact = items[0]
+                            break
+                    if artifact:
+                        break
+
+                if artifact is None:
+                    raise RuntimeError(f"ComfyUI job {prompt_id} produced no media outputs")
+
+                file_res = await client.get(
+                    f"{base_url}/view",
+                    params={
+                        "filename": artifact["filename"],
+                        "subfolder": artifact.get("subfolder", ""),
+                        "type": artifact.get("type", "output"),
+                    },
+                )
+                file_res.raise_for_status()
+
+                dest = Path(output_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(file_res.content)
+                return dest
+
+    async def render_keyframe(
+        self,
+        shot: ShotSpec,
+        output_path: str | Path,
+        seed: int | None = None,
+    ) -> Path:
+        raw = self._load_workflow("keyframe.json")
+        wf = _inject_placeholders(
+            copy.deepcopy(raw),
+            {
+                "__MODEL__": self.cfg.models.image_gen,
+                "__PROMPT__": shot.visual_prompt,
+                "__NEGATIVE_PROMPT__": shot.negative_prompt,
+                "__WIDTH__": self.cfg.render.width,
+                "__HEIGHT__": self.cfg.render.height,
+                "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
+            },
+        )
+        return await self._run_graph(wf, output_path)
+
+    async def inpaint_region(
+        self,
+        image_path: Path,
+        mask_path: Path,
+        repair_prompt: str,
+        denoise: float,
+        attempt_num: int,
+        output_dir: str | Path = "workspace/repairs",
+    ) -> Path:
+        """Matches critic.py InpaintCallback signature for surgical bbox repair."""
+        base_url = self.urls[0]
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            remote_img = await self._upload_image(client, base_url, image_path)
+            remote_mask = await self._upload_image(client, base_url, mask_path)
+
+        raw = self._load_workflow("inpaint.json")
+        wf = _inject_placeholders(
+            copy.deepcopy(raw),
+            {
+                "__MODEL__": self.cfg.models.image_gen,
+                "__IMAGE__": remote_img,
+                "__MASK__": remote_mask,
+                "__PROMPT__": repair_prompt,
+                "__DENOISE__": denoise,
+                "__SEED__": random.randint(1, 2**31 - 1),
+            },
+        )
+        out_path = Path(output_dir) / f"{image_path.stem}_repair{attempt_num}.png"
+        return await self._run_graph(wf, out_path)
+
+    async def animate_shot(
+        self,
+        shot: ShotSpec,
+        keyframe_path: str | Path,
+        output_path: str | Path,
+        seed: int | None = None,
+    ) -> Path:
+        """Route 'workhorse' shots to LTX-2.5 and 'hero' shots to Wan 2.2."""
+        is_hero = shot.render_tier == "hero"
+        wf_name = "animate_hero.json" if is_hero else "animate_workhorse.json"
+        model_name = self.cfg.models.video_hero if is_hero else self.cfg.models.video_workhorse
+        frame_count = max(25, int(round(shot.duration_sec * self.cfg.render.fps)) + 1)
+
+        base_url = self.urls[0]
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            remote_img = await self._upload_image(client, base_url, keyframe_path)
+
+        raw = self._load_workflow(wf_name)
+        motion_prompt = f"{shot.camera_motion}, {shot.visual_prompt}"
+        wf = _inject_placeholders(
+            copy.deepcopy(raw),
+            {
+                "__MODEL__": model_name,
+                "__IMAGE__": remote_img,
+                "__PROMPT__": motion_prompt,
+                "__NEGATIVE_PROMPT__": shot.negative_prompt,
+                "__WIDTH__": self.cfg.render.width,
+                "__HEIGHT__": self.cfg.render.height,
+                "__FRAMES__": frame_count,
+                "__FPS__": self.cfg.render.fps,
+                "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
+            },
+        )
+        return await self._run_graph(wf, output_path)

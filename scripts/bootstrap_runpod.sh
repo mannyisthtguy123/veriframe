@@ -52,13 +52,9 @@ dl_if_missing() {
 }
 
 echo "==> 4/5 Verifying ComfyUI model weights..."
-# Qwen-Image-2512 FP8 + CLIP + VAE
-dl_if_missing "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors" \
-    "${COMFY_DIR}/models/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors"
-dl_if_missing "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors" \
-    "${COMFY_DIR}/models/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors"
-dl_if_missing "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors" \
-    "${COMFY_DIR}/models/vae/qwen_image_vae.safetensors"
+# Uncensored Anime Keyframe & Inpaint Checkpoint (NoobAI-XL v1.1)
+dl_if_missing "https://huggingface.co/arcacolab/models-moved/resolve/main/NoobAI-XL-v1.1.safetensors" \
+    "${COMFY_DIR}/models/checkpoints/NoobAI-XL-v1.1.safetensors"
 
 # LTX-Video Workhorse + T5-XXL
 dl_if_missing "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-13b-0.9.7-distilled.safetensors" \
@@ -74,13 +70,13 @@ dl_if_missing "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resol
 dl_if_missing "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors" \
     "${COMFY_DIR}/models/vae/wan_2.1_vae.safetensors"
 
-echo "==> 5/5 Starting Ollama, ComfyUI, Qwen3-TTS, and VeriFrame Studio..."
+echo "==> 5/5 Starting Ollama (abliterated crew), ComfyUI, Qwen3-TTS, and VeriFrame Studio..."
 if ! command -v ollama >/dev/null 2>&1; then
     curl -fsSL https://ollama.com/install.sh | sh
 fi
 pgrep -x ollama >/dev/null || (nohup ollama serve >/tmp/ollama.log 2>&1 & sleep 3)
-ollama pull qwen3.8:27b
-ollama pull qwen3-vl:32b
+ollama pull huihui_ai/qwen3.8-abliterated:27b
+ollama pull huihui_ai/qwen3-vl-abliterated:32b
 
 pgrep -f "ComfyUI/main.py" >/dev/null || (
     nohup "${REPO_DIR}/.venv/bin/python" "${COMFY_DIR}/main.py" --listen 0.0.0.0 --port 8188 >/tmp/comfyui.log 2>&1 &
@@ -95,7 +91,7 @@ pgrep -f "veriframe.ui:app" >/dev/null || (
 sleep 3
 echo ""
 echo "===================================================="
-echo " VeriFrame RunPod Studio is LIVE!"
+echo " VeriFrame RunPod Studio (Abliterated Stack) is LIVE!"
 echo "  - Studio Web UI : http://0.0.0.0:8000"
 echo "  - ComfyUI API   : http://0.0.0.0:8188"
 echo "  - Qwen3-TTS API : http://127.0.0.1:8020"

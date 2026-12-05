@@ -1,57 +1,59 @@
 {
   "1": {
-    "class_type": "UNETLoader",
-    "inputs": { "unet_name": "__MODEL__", "weight_dtype": "fp8_e4m3fn" }
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": { "ckpt_name": "__MODEL__" }
   },
   "2": {
-    "class_type": "CLIPLoader",
-    "inputs": { "clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "type": "qwen_image" }
+    "class_type": "CLIPSetLastLayer",
+    "inputs": { "clip": ["1", 1], "stop_at_clip_layer": -2 }
   },
   "3": {
-    "class_type": "VAELoader",
-    "inputs": { "vae_name": "qwen_image_vae.safetensors" }
-  },
-  "4": {
     "class_type": "LoadImage",
     "inputs": { "image": "__IMAGE__", "upload": "image" }
   },
-  "5": {
+  "4": {
     "class_type": "LoadImageMask",
     "inputs": { "image": "__MASK__", "channel": "red", "upload": "image" }
   },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "masterpiece, best quality, anime screencap, __PROMPT__",
+      "clip": ["2", 0]
+    }
+  },
   "6": {
     "class_type": "CLIPTextEncode",
-    "inputs": { "text": "__PROMPT__", "clip": ["2", 0] }
+    "inputs": {
+      "text": "lowres, bad anatomy, bad hands, extra digits, blurry, artifacts, watermark",
+      "clip": ["2", 0]
+    }
   },
   "7": {
-    "class_type": "CLIPTextEncode",
-    "inputs": { "text": "blurry, deformed, extra fingers, artifacts, low quality", "clip": ["2", 0] }
+    "class_type": "VAEEncodeForInpaint",
+    "inputs": { "pixels": ["3", 0], "vae": ["1", 2], "mask": ["4", 0], "grow_mask_by": 8 }
   },
   "8": {
-    "class_type": "VAEEncodeForInpaint",
-    "inputs": { "pixels": ["4", 0], "vae": ["3", 0], "mask": ["5", 0], "grow_mask_by": 6 }
-  },
-  "9": {
     "class_type": "KSampler",
     "inputs": {
       "seed": "__SEED__",
-      "steps": 20,
-      "cfg": 4.0,
-      "sampler_name": "euler",
-      "scheduler": "simple",
+      "steps": 24,
+      "cfg": 5.5,
+      "sampler_name": "euler_ancestral",
+      "scheduler": "normal",
       "denoise": "__DENOISE__",
       "model": ["1", 0],
-      "positive": ["6", 0],
-      "negative": ["7", 0],
-      "latent_image": ["8", 0]
+      "positive": ["5", 0],
+      "negative": ["6", 0],
+      "latent_image": ["7", 0]
     }
   },
-  "10": {
+  "9": {
     "class_type": "VAEDecode",
-    "inputs": { "samples": ["9", 0], "vae": ["3", 0] }
+    "inputs": { "samples": ["8", 0], "vae": ["1", 2] }
   },
-  "11": {
+  "10": {
     "class_type": "SaveImage",
-    "inputs": { "filename_prefix": "veriframe_repair", "images": ["10", 0] }
+    "inputs": { "filename_prefix": "veriframe_repair", "images": ["9", 0] }
   }
 }

@@ -3,13 +3,13 @@ comfy_url: http://127.0.0.1:8188
 max_parallel_workers: 8
 
 models:
-  scriptwriter: qwen3.8:27b
-  director: qwen3.8:27b
-  critic_vlm: qwen3-vl:32b
-  tts: qwen3-tts-1.7b
-  image_gen: qwen-image-2512-fp8
-  video_workhorse: ltx-2.5-fast
-  video_hero: wan2.2-i2v-a14b
+  scriptwriter: huihui_ai/qwen3.8-abliterated:27b
+  director: huihui_ai/qwen3.8-abliterated:27b
+  critic_vlm: huihui_ai/qwen3-vl-abliterated:32b
+  tts: Qwen/Qwen3-TTS-12Hz-1.7B-Base
+  image_gen: NoobAI-XL-v1.1.safetensors
+  video_workhorse: ltxv-13b-0.9.7-distilled.safetensors
+  video_hero: wan2.2_i2v_14B_fp8_scaled.safetensors
 
 render:
   width: 1280

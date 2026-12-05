@@ -296,6 +296,16 @@ def status(show_id: str = typer.Argument(..., help="Show ID inside workspace/sho
         )
     console.print(table)
 
+@app.command("ui")
+def launch_ui(
+    host: str = typer.Option("0.0.0.0", "--host"),
+    port: int = typer.Option(8000, "--port"),
+) -> None:
+    """Launch the VeriFrame Studio Web UI & Director Collaboration Room."""
+    import uvicorn
+
+    console.print(f"[bold cyan]VeriFrame Studio running at[/bold cyan] http://127.0.0.1:{port}")
+    uvicorn.run("veriframe.ui:app", host=host, port=port, reload=False)
 
 if __name__ == "__main__":
     app()

@@ -67,6 +67,7 @@ Work Log Input:
 Create the 4-act episode outline."""
 
     response = await client.chat(
+        think=False,
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_OUTLINER},
@@ -101,6 +102,7 @@ Raw Work Log Context:
 Write all scenes for Act {act.act_number}. Use scene_id format 'act{act.act_number}_sc01', 'act{act.act_number}_sc02', etc."""
 
     response = await client.chat(
+        think=False,
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_SCENE_WRITER},

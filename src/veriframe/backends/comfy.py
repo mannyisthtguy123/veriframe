@@ -42,7 +42,7 @@ class ComfyWorkerPool:
         self.cfg = cfg
         self.urls = [u.rstrip("/") for u in (worker_urls or [cfg.comfy_url])]
         self.workflows_dir = Path(workflows_dir)
-        self._sem = asyncio.Semaphore(cfg.max_parallel_workers)
+        self._sem = asyncio.Semaphore(min(cfg.max_parallel_workers, max(1, len(self.urls))))
         self._rr_index = 0
         self._client_id = str(uuid.uuid4())
 
@@ -61,19 +61,25 @@ class ComfyWorkerPool:
         self, client: httpx.AsyncClient, base_url: str, local_path: str | Path
     ) -> str:
         path = Path(local_path)
-        with path.open("rb") as f:
-            files = {"image": (path.name, f, "image/png")}
-            data = {"overwrite": "true"}
-            resp = await client.post(f"{base_url}/upload/image", files=files, data=data)
-            resp.raise_for_status()
-            return resp.json()["name"]
+        for attempt in range(5):
+            try:
+                with path.open("rb") as f:
+                    files = {"image": (path.name, f, "image/png")}
+                    data = {"overwrite": "true"}
+                    resp = await client.post(f"{base_url}/upload/image", files=files, data=data)
+                    resp.raise_for_status()
+                    return resp.json()["name"]
+            except httpx.ConnectError:
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(2.0)
 
     async def _run_graph(
         self,
         workflow: dict[str, Any],
         output_path: str | Path,
         poll_interval: float = 0.75,
-        timeout_sec: float = 600.0,
+        timeout_sec: float = 7200.0,
     ) -> Path:
         async with self._sem:
             base_url = self._next_url()
@@ -112,7 +118,8 @@ class ComfyWorkerPool:
                         break
 
                 if artifact is None:
-                    raise RuntimeError(f"ComfyUI job {prompt_id} produced no media outputs")
+                    st_msgs = history_entry.get("status", {}).get("messages", [])
+                    raise RuntimeError(f"ComfyUI job {prompt_id} produced no media outputs (status={st_msgs})")
 
                 file_res = await client.get(
                     f"{base_url}/view",
@@ -190,11 +197,19 @@ class ComfyWorkerPool:
         is_hero = shot.render_tier == "hero"
         wf_name = "animate_hero.json" if is_hero else "animate_workhorse.json"
         model_name = self.cfg.models.video_hero if is_hero else self.cfg.models.video_workhorse
-        frame_count = max(25, int(round(shot.duration_sec * self.cfg.render.fps)) + 1)
+        anim_fps = 16 if is_hero else self.cfg.render.fps
+        anim_w = 960 if is_hero else self.cfg.render.width
+        anim_h = 544 if is_hero else self.cfg.render.height
+        raw_frames = max(25, int(round(shot.duration_sec * anim_fps)) + 1)
+        step = 4 if is_hero else 8
+        aligned = ((raw_frames - 1) // step) * step + 1
+        frame_count = min(97, max(25, aligned)) if is_hero else max(25, aligned)
 
-        base_url = self.urls[0]
         async with httpx.AsyncClient(timeout=60.0) as client:
-            remote_img = await self._upload_image(client, base_url, keyframe_path)
+            uploaded_names = [
+                await self._upload_image(client, u, keyframe_path) for u in self.urls
+            ]
+        remote_img = uploaded_names[0]
 
         raw = self._load_workflow(wf_name)
         motion_prompt = f"{shot.camera_motion}, {shot.visual_prompt}"
@@ -205,10 +220,10 @@ class ComfyWorkerPool:
                 "__IMAGE__": remote_img,
                 "__PROMPT__": motion_prompt,
                 "__NEGATIVE_PROMPT__": shot.negative_prompt,
-                "__WIDTH__": self.cfg.render.width,
-                "__HEIGHT__": self.cfg.render.height,
+                "__WIDTH__": anim_w,
+                "__HEIGHT__": anim_h,
                 "__FRAMES__": frame_count,
-                "__FPS__": self.cfg.render.fps,
+                "__FPS__": anim_fps,
                 "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
             },
         )

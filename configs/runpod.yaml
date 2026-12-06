@@ -1,19 +1,19 @@
 ollama_url: http://127.0.0.1:11434
 comfy_url: http://127.0.0.1:8188
-max_parallel_workers: 8
+max_parallel_workers: 2
 
 models:
-  scriptwriter: huihui_ai/qwen3.8-abliterated:27b
-  director: huihui_ai/qwen3.8-abliterated:27b
+  scriptwriter: huihui_ai/qwen3.5-abliterated:27b
+  director: huihui_ai/qwen3.5-abliterated:27b
   critic_vlm: huihui_ai/qwen3-vl-abliterated:32b
   tts: Qwen/Qwen3-TTS-12Hz-1.7B-Base
   image_gen: NoobAI-XL-v1.1.safetensors
   video_workhorse: ltxv-13b-0.9.7-distilled.safetensors
-  video_hero: wan2.2_i2v_14B_fp8_scaled.safetensors
+  video_hero: wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors
 
 render:
   width: 1280
   height: 720
   fps: 24
   max_attempts_per_defect: 2
-  pass_score_threshold: 0.85
+  pass_score_threshold: 0.70

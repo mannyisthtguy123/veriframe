@@ -171,6 +171,7 @@ Current Shots Under Review:
 Revise ONLY the shots needed to satisfy the showrunner's note while preserving valid shot_id and scene_id values."""
 
     resp = await client.chat(
+        think=False,
         model=cfg.models.director,
         messages=[
             {
@@ -180,7 +181,7 @@ Revise ONLY the shots needed to satisfy the showrunner's note while preserving v
             {"role": "user", "content": prompt},
         ],
         format=DirectorRevisionResponse.model_json_schema(),
-        options={"temperature": 0.4},
+        options={"temperature": 0.4, "num_ctx": 24576, "num_predict": 12288},
     )
     revision = DirectorRevisionResponse.model_validate_json(resp.message.content)
     updates_by_id = {s.shot_id: s for s in revision.updated_shots}
@@ -241,21 +242,28 @@ async def _background_render(
         bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
         shot_list = ShotList.model_validate_json((ep_dir / "shot_list.json").read_text(encoding="utf-8"))
         db = StateDB(show_dir / "state.db")
+        total_shots = len(shot_list.shots)
 
-        _RENDER_TASKS[key] = "3/6 Generating Qwen3-TTS audio stems..."
-        shot_list = await generate_episode_audio(cfg, bible, shot_list, ep_dir, db, tts_url=tts_url)
+        audio_dir = ep_dir / "audio"
+        if all((audio_dir / f"{s.shot_id}.wav").exists() for s in shot_list.shots):
+            _RENDER_TASKS[key] = f"3/6 Verified {total_shots}/{total_shots} cached audio stems..."
+        else:
+            _RENDER_TASKS[key] = "3/6 Generating Qwen3-TTS audio stems..."
+            shot_list = await generate_episode_audio(cfg, bible, shot_list, ep_dir, db, tts_url=tts_url)
 
         pool = ComfyWorkerPool(cfg, worker_urls=worker_urls)
         scenes_grouped: dict[str, list[ShotSpec]] = defaultdict(list)
         for s in shot_list.shots:
             scenes_grouped[s.scene_id].append(s)
 
-        _RENDER_TASKS[key] = "4/6 Rendering keyframes + Critic 2-try repair loop..."
-        sem = asyncio.Semaphore(cfg.max_parallel_workers)
+        kf_done = 0
+        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: 0/{total_shots} shots..."
+        sem = asyncio.Semaphore(min(cfg.max_parallel_workers, max(1, len(pool.urls))))
         kf_dir = ep_dir / "keyframes"
         repair_dir = ep_dir / "repairs"
 
         async def _run_scene(shots: list[ShotSpec]) -> None:
+            nonlocal kf_done
             async with sem:
                 prev_frame: Path | None = None
 
@@ -267,26 +275,59 @@ async def _background_render(
                     )
 
                 for shot in shots:
+                    rec = db.get_shot(shot.shot_id) or {}
+                    existing_kf = rec.get("best_frame_path")
+                    if existing_kf and Path(existing_kf).exists():
+                        prev_frame = Path(existing_kf)
+                        kf_done += 1
+                        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
+                        continue
+
+                    repairs = sorted(repair_dir.glob(f"{shot.shot_id}_raw_repair*.png"), reverse=True)
                     raw_kf = kf_dir / f"{shot.shot_id}_raw.png"
+                    disk_kf = repairs[0] if repairs else (raw_kf if raw_kf.exists() else None)
+                    if disk_kf is not None:
+                        with db._connect() as conn:
+                            conn.execute(
+                                "UPDATE shots SET best_frame_path = ?, status = 'keyframe_approved' WHERE shot_id = ?",
+                                (str(disk_kf), shot.shot_id),
+                            )
+                        prev_frame = disk_kf
+                        kf_done += 1
+                        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
+                        continue
+
                     await pool.render_keyframe(shot, raw_kf)
                     best_frame, _ = await verify_and_repair_frame(
                         cfg, db, shot, bible, raw_kf, repair_dir, _inpaint_cb, prev_frame_path=prev_frame
                     )
                     prev_frame = best_frame
+                    kf_done += 1
+                    _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
 
         await asyncio.gather(*[_run_scene(shots) for shots in scenes_grouped.values()])
 
-        _RENDER_TASKS[key] = "5/6 Animating shots across RunPod workers..."
         clip_dir = ep_dir / "clips"
+        anim_done = 0
+        _RENDER_TASKS[key] = f"5/6 Animating clips: 0/{total_shots} shots..."
 
         async def _anim(shot: ShotSpec) -> None:
+            nonlocal anim_done
+            clip_out = clip_dir / f"{shot.shot_id}.mp4"
+            if clip_out.exists() and clip_out.stat().st_size > 10000:
+                db.set_shot_video(shot.shot_id, str(clip_out))
+                anim_done += 1
+                _RENDER_TASKS[key] = f"5/6 Animating clips: {anim_done}/{total_shots} shots..."
+                return
+
             rec = db.get_shot(shot.shot_id)
             if not rec or not rec.get("best_frame_path"):
                 return
-            clip_out = clip_dir / f"{shot.shot_id}.mp4"
             await pool.animate_shot(shot, rec["best_frame_path"], clip_out)
             detect_temporal_spike_frames(clip_out)
             db.set_shot_video(shot.shot_id, str(clip_out))
+            anim_done += 1
+            _RENDER_TASKS[key] = f"5/6 Animating clips: {anim_done}/{total_shots} shots..."
 
         await asyncio.gather(*[_anim(s) for s in shot_list.shots])
 
@@ -358,6 +399,8 @@ HTML_PAGE = """<!doctype html>
   </div>
   <div>
     <div class="panel">
+      <h3 style="margin-top:0">Episode Script</h3>
+      <pre id="scriptBox" style="white-space:pre-wrap;font-size:12px;color:#c9d1d9;max-height:260px;overflow-y:auto;background:#0d1117;padding:10px;border-radius:6px;border:1px solid #30363d;margin-bottom:16px">Loading script...</pre>
       <h3 style="margin-top:0">Storyboard, Critic QC & Live Clips (<span id="shotCount">0</span> shots)</h3>
       <div id="shotGrid" class="grid"></div>
     </div>
@@ -372,6 +415,8 @@ async function init() {
   if (data.shows.length) loadState();
 }
 async function loadState() {
+  if (Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended && v.readyState > 2)) return;
+  if (window._masterMounted && window._lastStatus === 'completed') return;
   const show = document.getElementById('showSelect').value;
   const ep = document.getElementById('epInput').value;
   if (!show) return;
@@ -382,9 +427,12 @@ async function loadState() {
     document.getElementById('logJson').value = JSON.stringify(data.sample_log, null, 2);
   }
   document.getElementById('statusBanner').textContent = 'Pipeline: ' + data.render_status;
+  if (data.script) document.getElementById('scriptBox').textContent = JSON.stringify(data.script, null, 2);
   if (data.master_url) {
-    document.getElementById('masterBox').innerHTML = `<p style="color:#7ee787;font-size:12px">Master Ready:</p><video controls src="${data.master_url}"></video>`;
+  window._lastStatus = data.render_status;
+    document.getElementById('masterBox').innerHTML = `<p style="color:#7ee787;font-size:12px">Master Ready:</p><video controls src="${data.master_url}"></video><div style="margin-top:6px"><a href="${data.master_url}" target="_blank" download="ep01_master.mp4" style="color:#58a6ff;font-size:13px;font-weight:600">Open / Download Master MP4</a></div>`;
   }
+  if (data.master_url) window._masterMounted = true;
   const shots = data.shot_list ? data.shot_list.shots : [];
   document.getElementById('shotCount').textContent = shots.length;
   const db = data.db_shots || {};

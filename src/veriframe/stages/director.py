@@ -25,7 +25,7 @@ Rules:
 - Include each visible character's exact visual_description keywords and LoRA trigger name in visual_prompt so the keyframe model keeps them on-model."""
 
 
-async def _direct_scene(
+async def _direct_scene_once(
     sem: asyncio.Semaphore,
     client: AsyncClient,
     model: str,
@@ -58,13 +58,15 @@ Break this scene into sequential shots. Format shot_id as 'sc{scene_index:02d}_s
 Ensure every dialogue line from the scene is assigned to a shot's dialogue_text and speaker_id."""
 
         response = await client.chat(
+            think=False,
             model=model,
             messages=[
                 {"role": "system", "content": SYSTEM_DIRECTOR},
                 {"role": "user", "content": prompt},
+                {"role": "user", "content": "IMPORTANT: Output strictly 3 to 5 shots for this scene. Keep each visual_prompt concise (15-30 words max) and NEVER repeat words or comma-separated tags."},
             ],
             format=SceneShots.model_json_schema(),
-            options={"temperature": 0.5},
+            options={"temperature": 0.4, "repeat_penalty": 1.25, "num_ctx": 16384, "num_predict": 3072},
         )
         parsed = SceneShots.model_validate_json(response.message.content)
 
@@ -79,39 +81,51 @@ Ensure every dialogue line from the scene is assigned to a shot's dialogue_text 
         return parsed.shots
 
 
+async def _direct_scene(*args, **kwargs):
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            return await _direct_scene_once(*args, **kwargs)
+        except Exception as exc:
+            last_err = exc
+            print(f"  [retry {attempt}/3] Scene JSON error: {exc}", flush=True)
+    raise last_err
+
+
 async def direct_episode(
     cfg: RunPodConfig,
     bible: ShowBible,
     script: EpisodeScript,
     output_dir: str | Path,
     db: StateDB,
-    concurrency: int = 4,
+    concurrency: int = 2,
 ) -> ShotList:
     client = AsyncClient(host=cfg.ollama_url)
     sem = asyncio.Semaphore(concurrency)
-
-    tasks = [
-        _direct_scene(sem, client, cfg.models.director, bible, scene, idx)
-        for idx, scene in enumerate(script.scenes, start=1)
-    ]
-    scene_shot_groups = await asyncio.gather(*tasks)
-
-    all_shots: list[ShotSpec] = []
-    for group in scene_shot_groups:
-        all_shots.extend(group)
-
-    # Register every shot in SQLite with a deterministic prompt hash for incremental re-renders
-    for shot in all_shots:
-        db.upsert_shot(
-            shot_id=shot.shot_id,
-            episode_id=script.episode_id,
-            scene_id=shot.scene_id,
-            prompt_hash=hash_payload(shot.model_dump()),
-            duration_sec=shot.duration_sec,
-        )
-
-    shot_list = ShotList(episode_id=script.episode_id, shots=all_shots)
+    total_sc = len(script.scenes)
     out_path = Path(output_dir) / "shot_list.json"
+    status_file = Path(output_dir) / ".status"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(shot_list.model_dump_json(indent=2), encoding="utf-8")
-    return shot_list
+    status_file.write_text(f"Directing scene 0/{total_sc}...", encoding="utf-8")
+    by_idx: dict[int, list[ShotSpec]] = {}
+
+    async def _run_one(idx: int, scene) -> None:
+        shots = await _direct_scene(sem, client, cfg.models.director, bible, scene, idx)
+        by_idx[idx] = shots
+        ordered = [s for i in sorted(by_idx) for s in by_idx[i]]
+        for s in shots:
+            db.upsert_shot(
+                shot_id=s.shot_id,
+                episode_id=script.episode_id,
+                scene_id=s.scene_id,
+                prompt_hash=hash_payload(s.model_dump()),
+                duration_sec=s.duration_sec,
+            )
+        out_path.write_text(ShotList(episode_id=script.episode_id, shots=ordered).model_dump_json(indent=2), encoding="utf-8")
+        msg = f"Directing scene {len(by_idx)}/{total_sc} ({len(ordered)} shots ready)..."
+        print(msg, flush=True)
+        status_file.write_text(msg, encoding="utf-8")
+
+    await asyncio.gather(*[_run_one(i, sc) for i, sc in enumerate(script.scenes, start=1)])
+    status_file.unlink(missing_ok=True)
+    return ShotList.model_validate_json(out_path.read_text(encoding="utf-8"))

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+import re
 import cv2
 import numpy as np
 from ollama import AsyncClient
 from PIL import Image
+from pydantic import BaseModel, Field
 
 from veriframe.config import RunPodConfig
 from veriframe.db import StateDB
@@ -23,6 +25,23 @@ Rules:
 - Set passed=true ONLY if there are zero critical or moderate defects and overall quality score >= 0.70."""
 
 
+class ContinuityPlan(BaseModel):
+    same_environment: bool = Field(
+        description="True if this shot continues in the exact same room/street/lighting as the previous clip"
+    )
+    use_prev_exit_frame: bool = Field(
+        description="True to condition the next keyframe directly on the previous clip's final frame"
+    )
+    denoise_strength: float = Field(
+        ge=0.40,
+        le=0.78,
+        description="0.48-0.58 for subtle angle/expression continuation; 0.65-0.75 for wider camera cuts",
+    )
+    locked_visual_prompt: str = Field(
+        description="Concrete visual prompt preserving exact wardrobe, hair, lighting, and 1880s setting from the images"
+    )
+
+
 def _clamp_bbox(bbox: list[int], width: int, height: int) -> list[int]:
     x1, y1, x2, y2 = bbox
     lo_x, hi_x = max(0, min(x1, x2)), min(width, max(x1, x2))
@@ -32,6 +51,122 @@ def _clamp_bbox(bbox: list[int], width: int, height: int) -> list[int]:
     if hi_y <= lo_y:
         hi_y = min(height, lo_y + 16)
     return [lo_x, lo_y, hi_x, hi_y]
+
+
+def extract_last_frame(video_path: str | Path, out_image_path: str | Path) -> Path | None:
+    """Extract the final rendered frame of a completed MP4 clip for chronological conditioning."""
+    vp = Path(video_path)
+    if not vp.exists() or vp.stat().st_size < 10000:
+        return None
+    cap = cv2.VideoCapture(str(vp))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 1))
+    ok, frame = cap.read()
+    cap.release()
+    if not ok or frame is None:
+        return None
+    out = Path(out_image_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), frame)
+    return out
+
+
+async def plan_next_shot_continuity(
+    cfg: RunPodConfig,
+    next_shot: ShotSpec,
+    bible: ShowBible,
+    prev_clip_exit_frame: str | Path | None = None,
+) -> tuple[Path | None, float, str]:
+    """Have the Vision Critic inspect the previous clip's exit frame + character mockups BEFORE rendering."""
+    char_map = {c.character_id: c for c in bible.characters}
+    char_refs: list[Path] = []
+    char_descs: list[str] = []
+
+    for cid in next_shot.characters_present:
+        c = char_map.get(cid)
+        if not c:
+            continue
+        char_descs.append(f"- {c.name} ({cid}): {c.visual_description}")
+        for r in c.reference_images[:1]:
+            if Path(r).exists():
+                char_refs.append(Path(r))
+
+    prev_path = (
+        Path(prev_clip_exit_frame)
+        if prev_clip_exit_frame and Path(prev_clip_exit_frame).exists()
+        else None
+    )
+    default_ref = prev_path or (char_refs[0] if char_refs else None)
+    default_denoise = 0.58 if prev_path else 0.70
+
+    if default_ref is None:
+        return None, 1.0, next_shot.visual_prompt
+
+    images: list[str] = []
+    guide: list[str] = []
+    if prev_path:
+        images.append(str(prev_path))
+        guide.append(f"Image {len(images)}: Final exit frame from the immediately preceding video clip.")
+    for ref in char_refs:
+        images.append(str(ref))
+        guide.append(f"Image {len(images)}: Canonical character mockup sheet ({ref.stem}).")
+
+    prompt = f"""{chr(10).join(guide)}
+
+Show Style: {bible.style_prompt}
+Characters in Next Shot:
+{chr(10).join(char_descs) or '- Environment/establishing shot'}
+
+Next Shot Spec:
+- Shot ID: {next_shot.shot_id} (Scene: {next_shot.scene_id})
+- Framing: {next_shot.framing} | Camera: {next_shot.camera_motion}
+- Draft Visual Prompt: {next_shot.visual_prompt}
+
+Inspect the previous clip's exit frame and the character mockups. Write a locked_visual_prompt that keeps character outfits, hair, lighting, and 1880s western anime setting strictly consistent with the images (never invent modern items, monitors, visors, or comic panels). Decide whether to condition on the previous clip's exit frame or the character sheet."""
+
+    client = AsyncClient(host=cfg.ollama_url)
+    chat_kwargs = dict(
+        model=cfg.models.critic_vlm,
+        messages=[
+            {
+                "role": "system",
+                "content": "You are an anime continuity director. Return valid ContinuityPlan JSON only.",
+            },
+            {"role": "user", "content": prompt, "images": images},
+        ],
+        format=ContinuityPlan.model_json_schema(),
+        options={"temperature": 0.15, "num_predict": 512},
+    )
+    try:
+        try:
+            resp = await client.chat(**chat_kwargs, think=False)
+        except TypeError:
+            resp = await client.chat(**chat_kwargs)
+
+        raw = (resp.message.content or "").strip()
+        raw = re.sub(r"<think>[\s\S]*?</think>", "", raw).strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```\$", "", raw).strip()
+        if raw and not raw.startswith("{"):
+            m = re.search(r"\{[\s\S]*\}", raw)
+            if m:
+                raw = m.group(0)
+
+        plan = ContinuityPlan.model_validate_json(raw)
+        chosen_ref = (
+            prev_path
+            if (plan.use_prev_exit_frame and prev_path)
+            else (char_refs[0] if char_refs else prev_path)
+        )
+        locked_prompt = (
+            plan.locked_visual_prompt
+            if bible.style_prompt in plan.locked_visual_prompt
+            else f"{bible.style_prompt}, {plan.locked_visual_prompt}"
+        )
+        return chosen_ref, plan.denoise_strength, locked_prompt
+    except Exception:
+        return default_ref, default_denoise, next_shot.visual_prompt
 
 
 def build_feathered_mask(
@@ -221,7 +356,6 @@ Image Dimensions: {width}x{height}
 
 Audit Image 1 and return a CriticReport JSON."""
 
-    import re
     client = AsyncClient(host=cfg.ollama_url)
     report: CriticReport | None = None
     for attempt in range(3):

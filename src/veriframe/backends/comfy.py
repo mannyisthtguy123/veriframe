@@ -136,21 +136,32 @@ class ComfyWorkerPool:
                 dest.write_bytes(file_res.content)
                 return dest
 
-    async def render_keyframe(
+    async def render_conditioned_keyframe(
         self,
         shot: ShotSpec,
+        reference_image_path: str | Path,
         output_path: str | Path,
+        denoise: float = 0.62,
         seed: int | None = None,
     ) -> Path:
-        raw = self._load_workflow("keyframe.json")
+        """Generate a keyframe anchored to a previous clip's exit frame or character sheet."""
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            uploaded = [
+                await self._upload_image(client, u, reference_image_path) for u in self.urls
+            ]
+        remote_ref = uploaded[0]
+
+        raw = self._load_workflow("keyframe_continuity.json")
         wf = _inject_placeholders(
             copy.deepcopy(raw),
             {
                 "__MODEL__": self.cfg.models.image_gen,
+                "__REF_IMAGE__": remote_ref,
                 "__PROMPT__": shot.visual_prompt,
                 "__NEGATIVE_PROMPT__": shot.negative_prompt,
                 "__WIDTH__": self.cfg.render.width,
                 "__HEIGHT__": self.cfg.render.height,
+                "__DENOISE__": max(0.35, min(0.82, float(denoise))),
                 "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
             },
         )

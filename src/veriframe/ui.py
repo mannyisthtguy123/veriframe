@@ -252,84 +252,59 @@ async def _background_render(
             shot_list = await generate_episode_audio(cfg, bible, shot_list, ep_dir, db, tts_url=tts_url)
 
         pool = ComfyWorkerPool(cfg, worker_urls=worker_urls)
-        scenes_grouped: dict[str, list[ShotSpec]] = defaultdict(list)
-        for s in shot_list.shots:
-            scenes_grouped[s.scene_id].append(s)
-
-        kf_done = 0
-        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: 0/{total_shots} shots..."
-        sem = asyncio.Semaphore(min(cfg.max_parallel_workers, max(1, len(pool.urls))))
         kf_dir = ep_dir / "keyframes"
         repair_dir = ep_dir / "repairs"
-
-        async def _run_scene(shots: list[ShotSpec]) -> None:
-            nonlocal kf_done
-            async with sem:
-                prev_frame: Path | None = None
-
-                async def _inpaint_cb(
-                    img_path: Path, mask_path: Path, prompt: str, denoise: float, attempt: int
-                ) -> Path:
-                    return await pool.inpaint_region(
-                        img_path, mask_path, prompt, denoise, attempt, output_dir=repair_dir
-                    )
-
-                for shot in shots:
-                    rec = db.get_shot(shot.shot_id) or {}
-                    existing_kf = rec.get("best_frame_path")
-                    if existing_kf and Path(existing_kf).exists():
-                        prev_frame = Path(existing_kf)
-                        kf_done += 1
-                        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
-                        continue
-
-                    repairs = sorted(repair_dir.glob(f"{shot.shot_id}_raw_repair*.png"), reverse=True)
-                    raw_kf = kf_dir / f"{shot.shot_id}_raw.png"
-                    disk_kf = repairs[0] if repairs else (raw_kf if raw_kf.exists() else None)
-                    if disk_kf is not None:
-                        with db._connect() as conn:
-                            conn.execute(
-                                "UPDATE shots SET best_frame_path = ?, status = 'keyframe_approved' WHERE shot_id = ?",
-                                (str(disk_kf), shot.shot_id),
-                            )
-                        prev_frame = disk_kf
-                        kf_done += 1
-                        _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
-                        continue
-
-                    await pool.render_keyframe(shot, raw_kf)
-                    best_frame, _ = await verify_and_repair_frame(
-                        cfg, db, shot, bible, raw_kf, repair_dir, _inpaint_cb, prev_frame_path=prev_frame
-                    )
-                    prev_frame = best_frame
-                    kf_done += 1
-                    _RENDER_TASKS[key] = f"4/6 Keyframes & Critic QC: {kf_done}/{total_shots} shots..."
-
-        await asyncio.gather(*[_run_scene(shots) for shots in scenes_grouped.values()])
-
         clip_dir = ep_dir / "clips"
-        anim_done = 0
-        _RENDER_TASKS[key] = f"5/6 Animating clips: 0/{total_shots} shots..."
+        exit_dir = ep_dir / "exit_frames"
+        prev_clip_exit: Path | None = None
+        prev_scene_id: str | None = None
 
-        async def _anim(shot: ShotSpec) -> None:
-            nonlocal anim_done
+        async def _inpaint_cb(
+            img_path: Path, mask_path: Path, prompt: str, denoise: float, attempt: int
+        ) -> Path:
+            return await pool.inpaint_region(
+                img_path, mask_path, prompt, denoise, attempt, output_dir=repair_dir
+            )
+
+        for idx, shot in enumerate(shot_list.shots, start=1):
             clip_out = clip_dir / f"{shot.shot_id}.mp4"
             if clip_out.exists() and clip_out.stat().st_size > 10000:
                 db.set_shot_video(shot.shot_id, str(clip_out))
-                anim_done += 1
-                _RENDER_TASKS[key] = f"5/6 Animating clips: {anim_done}/{total_shots} shots..."
-                return
+                prev_clip_exit = extract_last_frame(clip_out, exit_dir / f"{shot.shot_id}_exit.png")
+                prev_scene_id = shot.scene_id
+                _RENDER_TASKS[key] = f"4-5/6 Chronological render: {idx}/{total_shots} clips ready..."
+                continue
 
-            rec = db.get_shot(shot.shot_id)
-            if not rec or not rec.get("best_frame_path"):
-                return
-            await pool.animate_shot(shot, rec["best_frame_path"], clip_out)
+            # Chain exit-frame conditioning within the same scene; reset to character mockups on hard scene cuts
+            scene_exit = prev_clip_exit if shot.scene_id == prev_scene_id else None
+
+            _RENDER_TASKS[key] = (
+                f"4-5/6 [{idx}/{total_shots}] Vision Critic planning continuity for {shot.shot_id}..."
+            )
+            ref_img, denoise, locked_prompt = await plan_next_shot_continuity(
+                cfg, shot, bible, prev_clip_exit_frame=scene_exit
+            )
+            shot.visual_prompt = locked_prompt
+
+            raw_kf = kf_dir / f"{shot.shot_id}_raw.png"
+            if ref_img is not None:
+                await pool.render_conditioned_keyframe(shot, ref_img, raw_kf, denoise=denoise)
+            else:
+                await pool.render_keyframe(shot, raw_kf)
+
+            best_frame, _ = await verify_and_repair_frame(
+                cfg, db, shot, bible, raw_kf, repair_dir, _inpaint_cb, prev_frame_path=scene_exit
+            )
+
+            _RENDER_TASKS[key] = (
+                f"4-5/6 [{idx}/{total_shots}] Animating {shot.shot_id} ({shot.render_tier})..."
+            )
+            await pool.animate_shot(shot, best_frame, clip_out)
             detect_temporal_spike_frames(clip_out)
             db.set_shot_video(shot.shot_id, str(clip_out))
-            anim_done += 1
-            _RENDER_TASKS[key] = f"5/6 Animating clips: {anim_done}/{total_shots} shots..."
 
-        await asyncio.gather(*[_anim(s) for s in shot_list.shots])
+            prev_clip_exit = extract_last_frame(clip_out, exit_dir / f"{shot.shot_id}_exit.png")
+            prev_scene_id = shot.scene_id
 
         _RENDER_TASKS[key] = "6/6 Mastering final episode (-14 LUFS)..."
         await assemble_episode(cfg, shot_list, ep_dir, db)

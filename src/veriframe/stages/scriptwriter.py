@@ -66,6 +66,7 @@ Work Log Input:
 
 Create the 4-act episode outline."""
 
+    prompt += "\n\nSTRUCTURAL MANDATE: Write 18 to 20 rich, chronological scenes. Do NOT include an opening intro or OP sequence—start directly in the story in Scene 1. Develop all four characters (Caleb, Vance, Silas, Mara) with meaningful dialogue and emotional stakes. End the script with a dedicated 2-scene atmospheric Outro sequence (id prefix 'outro_') suitable for closing credits."
     response = await client.chat(
         think=False,
         model=model,
@@ -74,7 +75,7 @@ Create the 4-act episode outline."""
             {"role": "user", "content": prompt},
         ],
         format=EpisodeOutline.model_json_schema(),
-        options={"temperature": 0.75},
+        options={"temperature": 0.65, "num_ctx": 16384, "num_predict": 6144},
     )
     return EpisodeOutline.model_validate_json(response.message.content)
 
@@ -109,7 +110,7 @@ Write all scenes for Act {act.act_number}. Use scene_id format 'act{act.act_numb
             {"role": "user", "content": prompt},
         ],
         format=ActScenes.model_json_schema(),
-        options={"temperature": 0.75},
+        options={"temperature": 0.65, "num_ctx": 16384, "num_predict": 6144},
     )
     parsed = ActScenes.model_validate_json(response.message.content)
     return parsed.scenes

@@ -40,7 +40,16 @@ class ComfyWorkerPool:
         workflows_dir: str | Path = "workflows",
     ) -> None:
         self.cfg = cfg
-        self.urls = [u.rstrip("/") for u in (worker_urls or [cfg.comfy_url])]
+        urls = [u.rstrip("/") for u in (worker_urls or []) if u.strip()]
+        if not urls:
+            urls = [cfg.comfy_url.rstrip("/")]
+            # Auto-include local second GPU ComfyUI worker (:8189) if listening
+            import socket
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.2)
+                if "127.0.0.1:8189" not in urls and sock.connect_ex(("127.0.0.1", 8189)) == 0:
+                    urls.append("http://127.0.0.1:8189")
+        self.urls = urls
         self.workflows_dir = Path(workflows_dir)
         self._sem = asyncio.Semaphore(min(cfg.max_parallel_workers, max(1, len(self.urls))))
         self._rr_index = 0
@@ -73,6 +82,7 @@ class ComfyWorkerPool:
                 if attempt == 4:
                     raise
                 await asyncio.sleep(2.0)
+        raise RuntimeError(f"Failed to upload {path} to {base_url}")
 
     async def _run_graph(
         self,
@@ -106,7 +116,6 @@ class ComfyWorkerPool:
                 if history_entry is None:
                     raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
 
-                # Locate first generated image or video artifact in node outputs
                 artifact: dict[str, str] | None = None
                 for node_out in history_entry.get("outputs", {}).values():
                     for media_key in ("gifs", "videos", "images"):
@@ -118,8 +127,10 @@ class ComfyWorkerPool:
                         break
 
                 if artifact is None:
-                    st_msgs = history_entry.get("status", {}).get("messages", [])
-                    raise RuntimeError(f"ComfyUI job {prompt_id} produced no media outputs (status={st_msgs})")
+                    status_info = history_entry.get("status", {}).get("messages", [])
+                    raise RuntimeError(
+                        f"ComfyUI job {prompt_id} produced no media outputs (status={status_info})"
+                    )
 
                 file_res = await client.get(
                     f"{base_url}/view",
@@ -135,6 +146,48 @@ class ComfyWorkerPool:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(file_res.content)
                 return dest
+
+    async def render_keyframe(
+        self,
+        shot: ShotSpec,
+        output_path: str | Path,
+        seed: int | None = None,
+    ) -> Path:
+        raw = self._load_workflow("keyframe.json")
+        wf = _inject_placeholders(
+            copy.deepcopy(raw),
+            {
+                "__MODEL__": self.cfg.models.image_gen,
+                "__PROMPT__": shot.visual_prompt,
+                "__NEGATIVE_PROMPT__": shot.negative_prompt,
+                "__WIDTH__": self.cfg.render.width,
+                "__HEIGHT__": self.cfg.render.height,
+                "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
+            },
+        )
+        return await self._run_graph(wf, output_path)
+
+
+    async def render_storyboard_sheet(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        output_path: str | Path,
+        seed: int | None = None,
+    ) -> Path:
+        raw = self._load_workflow("keyframe.json")
+        wf = _inject_placeholders(
+            copy.deepcopy(raw),
+            {
+                "__MODEL__": self.cfg.models.image_gen,
+                "__PROMPT__": prompt,
+                "__NEGATIVE_PROMPT__": negative_prompt,
+                "__WIDTH__": 960,
+                "__HEIGHT__": 1080,
+                "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
+            },
+        )
+        return await self._run_graph(wf, output_path)
 
     async def render_conditioned_keyframe(
         self,
@@ -177,18 +230,17 @@ class ComfyWorkerPool:
         output_dir: str | Path = "workspace/repairs",
     ) -> Path:
         """Matches critic.py InpaintCallback signature for surgical bbox repair."""
-        base_url = self.urls[0]
         async with httpx.AsyncClient(timeout=60.0) as client:
-            remote_img = await self._upload_image(client, base_url, image_path)
-            remote_mask = await self._upload_image(client, base_url, mask_path)
+            imgs = [await self._upload_image(client, u, image_path) for u in self.urls]
+            masks = [await self._upload_image(client, u, mask_path) for u in self.urls]
 
         raw = self._load_workflow("inpaint.json")
         wf = _inject_placeholders(
             copy.deepcopy(raw),
             {
                 "__MODEL__": self.cfg.models.image_gen,
-                "__IMAGE__": remote_img,
-                "__MASK__": remote_mask,
+                "__IMAGE__": imgs[0],
+                "__MASK__": masks[0],
                 "__PROMPT__": repair_prompt,
                 "__DENOISE__": denoise,
                 "__SEED__": random.randint(1, 2**31 - 1),
@@ -212,15 +264,10 @@ class ComfyWorkerPool:
         anim_w = 960 if is_hero else self.cfg.render.width
         anim_h = 544 if is_hero else self.cfg.render.height
         raw_frames = max(25, int(round(shot.duration_sec * anim_fps)) + 1)
-        step = 4 if is_hero else 8
-        aligned = ((raw_frames - 1) // step) * step + 1
-        frame_count = min(97, max(25, aligned)) if is_hero else max(25, aligned)
+        frame_count = min(97, raw_frames) if is_hero else raw_frames
 
         async with httpx.AsyncClient(timeout=60.0) as client:
-            uploaded_names = [
-                await self._upload_image(client, u, keyframe_path) for u in self.urls
-            ]
-        remote_img = uploaded_names[0]
+            uploaded = [await self._upload_image(client, u, keyframe_path) for u in self.urls]
 
         raw = self._load_workflow(wf_name)
         motion_prompt = f"{shot.camera_motion}, {shot.visual_prompt}"
@@ -228,7 +275,7 @@ class ComfyWorkerPool:
             copy.deepcopy(raw),
             {
                 "__MODEL__": model_name,
-                "__IMAGE__": remote_img,
+                "__IMAGE__": uploaded[0],
                 "__PROMPT__": motion_prompt,
                 "__NEGATIVE_PROMPT__": shot.negative_prompt,
                 "__WIDTH__": anim_w,

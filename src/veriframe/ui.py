@@ -15,9 +15,10 @@ from veriframe.config import RunPodConfig, load_config
 from veriframe.db import StateDB, hash_payload
 from veriframe.schema import EpisodeScript, ShotList, ShotSpec, ShowBible, WorkLogEntry
 from veriframe.stages.audio import generate_episode_audio
-from veriframe.stages.critic import detect_temporal_spike_frames, verify_and_repair_frame
+from veriframe.stages.critic import detect_temporal_spike_frames, extract_last_frame, plan_next_shot_continuity, verify_and_repair_frame
 from veriframe.stages.director import direct_episode
-from veriframe.stages.editor import assemble_episode
+from veriframe.stages.editor import assemble_episode, mux_single_shot
+from veriframe.stages.storyboard_sheet import build_clean_animation_prompt, build_shot_manga_storyboard_prompt
 from veriframe.stages.scriptwriter import write_episode_script
 
 Path("workspace/shows").mkdir(parents=True, exist_ok=True)
@@ -117,8 +118,45 @@ def get_episode_state(show_id: str, episode_id: str) -> dict:
             item["video_url"] = _to_media_url(item.get("video_path"))
             db_rows[item["shot_id"]] = item
 
+    sb_dir = ep_dir / "storyboard_pages"
+    sb_pages = [
+        _to_media_url(str(p))
+        for p in sorted(sb_dir.glob("page_*.png"))
+        if _to_media_url(str(p))
+    ] if sb_dir.exists() else []
+    active_ids: set[str] = set()
+    if script and isinstance(script.get("scenes"), list):
+        for sc in script["scenes"]:
+            for dl in sc.get("dialogue", []) or []:
+                if dl.get("speaker_id"):
+                    active_ids.add(dl["speaker_id"])
+    if shot_list and isinstance(shot_list.get("shots"), list):
+        for sh in shot_list["shots"]:
+            for cid in sh.get("characters_present", []) or []:
+                active_ids.add(cid)
+            if sh.get("speaker_id"):
+                active_ids.add(sh["speaker_id"])
+
+    ep_chars = []
+    for c in bible.characters:
+        panel_p = show_dir / "characters" / "panels" / f"{c.character_id}.png"
+        lineup_p = show_dir / "characters" / "cast_lineup.png"
+        portrait = _to_media_url(str(panel_p)) if panel_p.exists() else (
+            _to_media_url(c.reference_images[-1]) if c.reference_images else None
+        )
+        ep_chars.append({
+            "character_id": c.character_id,
+            "name": c.name,
+            "visual_description": c.visual_description,
+            "portrait_url": portrait,
+            "lineup_url": _to_media_url(str(lineup_p)) if lineup_p.exists() else None,
+            "in_episode": (c.character_id in active_ids) if active_ids else True,
+        })
+
     master_path = ep_dir / f"{episode_id}_master.mp4"
     return {
+        "episode_characters": ep_chars,
+        "storyboard_pages": sb_pages,
         "bible": bible.model_dump(),
         "sample_log": sample_log,
         "script": script,
@@ -129,17 +167,34 @@ def get_episode_state(show_id: str, episode_id: str) -> dict:
     }
 
 
+async def _background_plan(show_id: str, episode_id: str, work_log: WorkLogEntry) -> None:
+    key = f"{show_id}:{episode_id}"
+    try:
+        _RENDER_TASKS[key] = "1/2 Scriptwriter: drafting Episode 1 script..."
+        cfg = _get_cfg()
+        show_dir = Path("workspace/shows") / show_id
+        ep_dir = show_dir / episode_id
+        bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
+        db = StateDB(show_dir / "state.db")
+
+        script = await write_episode_script(cfg, bible, work_log, episode_id, ep_dir)
+        _RENDER_TASKS[key] = f"2/2 Director: building shot list for {len(script.scenes)} scenes..."
+        await direct_episode(cfg, bible, script, ep_dir, db)
+        _RENDER_TASKS[key] = "idle"
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        _RENDER_TASKS[key] = f"error: {exc}"
+
+
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/plan")
 async def plan_episode(show_id: str, episode_id: str, work_log: WorkLogEntry) -> dict:
-    cfg = _get_cfg()
-    show_dir = Path("workspace/shows") / show_id
-    ep_dir = show_dir / episode_id
-    bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
-    db = StateDB(show_dir / "state.db")
-
-    script = await write_episode_script(cfg, bible, work_log, episode_id, ep_dir)
-    shot_list = await direct_episode(cfg, bible, script, ep_dir, db)
-    return {"script": script.model_dump(), "shot_list": shot_list.model_dump()}
+    key = f"{show_id}:{episode_id}"
+    if _RENDER_TASKS.get(key, "").startswith(("1/2", "2/2")):
+        return {"status": "already_running", "render_status": _RENDER_TASKS[key]}
+    _RENDER_TASKS[key] = "1/2 Scriptwriter: drafting Episode 1 script..."
+    asyncio.create_task(_background_plan(show_id, episode_id, work_log))
+    return {"status": "started", "render_status": _RENDER_TASKS[key]}
 
 
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/director-chat")
@@ -236,6 +291,12 @@ async def _background_render(
 ) -> None:
     key = f"{show_id}:{episode_id}"
     try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+        from veriframe.stages.audio import get_wav_duration
+        from veriframe.stages.editor import mux_single_shot
+        from veriframe.stages.storyboard_sheet import LOCKED_NEGATIVE, LOCKED_STYLE
+
         cfg = _get_cfg()
         show_dir = Path("workspace/shows") / show_id
         ep_dir = show_dir / episode_id
@@ -244,72 +305,131 @@ async def _background_render(
         db = StateDB(show_dir / "state.db")
         total_shots = len(shot_list.shots)
 
+        # Stage 3: Ensure dialogue WAV stems exist
         audio_dir = ep_dir / "audio"
         if all((audio_dir / f"{s.shot_id}.wav").exists() for s in shot_list.shots):
-            _RENDER_TASKS[key] = f"3/6 Verified {total_shots}/{total_shots} cached audio stems..."
+            for s in shot_list.shots:
+                wav_p = audio_dir / f"{s.shot_id}.wav"
+                s.duration_sec = max(2.0, min(6.0, get_wav_duration(wav_p)))
+                db.set_shot_audio(s.shot_id, str(wav_p), s.duration_sec)
+            _RENDER_TASKS[key] = f"3/6 Audio stems ready ({total_shots}/{total_shots})"
         else:
-            _RENDER_TASKS[key] = "3/6 Generating Qwen3-TTS audio stems..."
+            _RENDER_TASKS[key] = "3/6 Generating multi-voice dialogue stems..."
             shot_list = await generate_episode_audio(cfg, bible, shot_list, ep_dir, db, tts_url=tts_url)
 
         pool = ComfyWorkerPool(cfg, worker_urls=worker_urls)
+        sb_dir = ep_dir / "storyboard_pages"
         kf_dir = ep_dir / "keyframes"
-        repair_dir = ep_dir / "repairs"
         clip_dir = ep_dir / "clips"
-        exit_dir = ep_dir / "exit_frames"
-        prev_clip_exit: Path | None = None
-        prev_scene_id: str | None = None
+        mux_dir = ep_dir / "muxed_shots"
+        sb_dir.mkdir(parents=True, exist_ok=True)
+        kf_dir.mkdir(parents=True, exist_ok=True)
 
-        async def _inpaint_cb(
-            img_path: Path, mask_path: Path, prompt: str, denoise: float, attempt: int
-        ) -> Path:
-            return await pool.inpaint_region(
-                img_path, mask_path, prompt, denoise, attempt, output_dir=repair_dir
-            )
+        scenes_grouped: dict[str, list[ShotSpec]] = defaultdict(list)
+        for s in shot_list.shots:
+            scenes_grouped[s.scene_id].append(s)
 
-        for idx, shot in enumerate(shot_list.shots, start=1):
-            clip_out = clip_dir / f"{shot.shot_id}.mp4"
-            if clip_out.exists() and clip_out.stat().st_size > 10000:
-                db.set_shot_video(shot.shot_id, str(clip_out))
-                prev_clip_exit = extract_last_frame(clip_out, exit_dir / f"{shot.shot_id}_exit.png")
-                prev_scene_id = shot.scene_id
-                _RENDER_TASKS[key] = f"4-5/6 Chronological render: {idx}/{total_shots} clips ready..."
-                continue
+        total_scenes = len(scenes_grouped)
+        shots_completed = 0
 
-            # Chain exit-frame conditioning within the same scene; reset to character mockups on hard scene cuts
-            scene_exit = prev_clip_exit if shot.scene_id == prev_scene_id else None
+        def _is_valid_frame(img_path: Path) -> bool:
+            if not (img_path.exists() and img_path.stat().st_size > 15000):
+                return False
+            with Image.open(img_path) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+                return float(arr.std()) > 18.0 and 15.0 < float(arr.mean()) < 240.0
 
-            _RENDER_TASKS[key] = (
-                f"4-5/6 [{idx}/{total_shots}] Vision Critic planning continuity for {shot.shot_id}..."
-            )
-            ref_img, denoise, locked_prompt = await plan_next_shot_continuity(
-                cfg, shot, bible, prev_clip_exit_frame=scene_exit
-            )
-            shot.visual_prompt = locked_prompt
+        def _compose_2x2_manga(frame_paths: list[Path], out_path: Path) -> None:
+            pw, ph, gap, border = 620, 350, 14, 16
+            canvas = Image.new("RGB", (border * 2 + pw * 2 + gap, border * 2 + ph * 2 + gap), (18, 20, 24))
+            draw = ImageDraw.Draw(canvas)
+            coords = [
+                (border, border),
+                (border + pw + gap, border),
+                (border, border + ph + gap),
+                (border + pw + gap, border + ph + gap),
+            ]
+            for i, (x, y) in enumerate(coords):
+                fp = frame_paths[i % len(frame_paths)]
+                with Image.open(fp) as im:
+                    panel = im.convert("RGB").resize((pw, ph), Image.Resampling.LANCZOS)
+                canvas.paste(panel, (x, y))
+                draw.rectangle([x - 2, y - 2, x + pw + 1, y + ph + 1], outline=(235, 238, 245), width=3)
+            canvas.save(out_path, format="PNG")
 
-            raw_kf = kf_dir / f"{shot.shot_id}_raw.png"
-            if ref_img is not None:
-                await pool.render_conditioned_keyframe(shot, ref_img, raw_kf, denoise=denoise)
-            else:
-                await pool.render_keyframe(shot, raw_kf)
+        # Sequential Scene-by-Scene Production (1 scene at a time)
+        for sc_idx, (sc_id, sc_shots) in enumerate(scenes_grouped.items(), start=1):
+            _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): rendering high-res anime frames..."
 
-            best_frame, _ = await verify_and_repair_frame(
-                cfg, db, shot, bible, raw_kf, repair_dir, _inpaint_cb, prev_frame_path=scene_exit
-            )
+            async def _render_clean_frame(idx_in_scene: int, shot: ShotSpec) -> Path:
+                clean_kf = kf_dir / f"{shot.shot_id}_clean.png"
+                if not _is_valid_frame(clean_kf):
+                    hq_prompt = f"masterpiece, best quality, {shot.visual_prompt}, {LOCKED_STYLE}, borderless"
+                    hq_neg = f"comic, 4 panels, manga grid, split screen, border, sketch, monochrome, blank, {LOCKED_NEGATIVE}"
+                    hq_shot = shot.model_copy(update={"visual_prompt": hq_prompt, "negative_prompt": hq_neg})
+                    for attempt in range(3):
+                        await pool.render_keyframe(hq_shot, clean_kf, seed=9100 + sc_idx * 100 + idx_in_scene * 10 + attempt)
+                        if _is_valid_frame(clean_kf):
+                            break
+                if not _is_valid_frame(clean_kf):
+                    raise RuntimeError(
+                        f"{shot.shot_id}: image failed basic validation after retries; "
+                        "stopping before video generation."
+                    )
+                return clean_kf
 
-            _RENDER_TASKS[key] = (
-                f"4-5/6 [{idx}/{total_shots}] Animating {shot.shot_id} ({shot.render_tier})..."
-            )
-            await pool.animate_shot(shot, best_frame, clip_out)
-            detect_temporal_spike_frames(clip_out)
-            db.set_shot_video(shot.shot_id, str(clip_out))
+            clean_frames = []
+            for i, s in enumerate(sc_shots):
+                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): frame {i+1}/{len(sc_shots)}..."
+                clean_frames.append(await _render_clean_frame(i, s))
 
-            prev_clip_exit = extract_last_frame(clip_out, exit_dir / f"{shot.shot_id}_exit.png")
-            prev_scene_id = shot.scene_id
+            # Assemble true 4-panel manga storyboard sheet from the 4 real scene frames
+            for i, shot in enumerate(sc_shots):
+                ordered_4 = [clean_frames[(i + k) % len(clean_frames)] for k in range(4)]
+                manga_path = sb_dir / f"{shot.shot_id}_manga.png"
+                _compose_2x2_manga(ordered_4, manga_path)
+                # Display the actual single-frame input used for animation.
+                # No critic score has been calculated here.
+                import sqlite3
+                with sqlite3.connect(str(show_dir / "state.db")) as frame_db:
+                    frame_db.execute(
+                        "UPDATE shots SET best_frame_path=?, best_score=0.0 "
+                        "WHERE episode_id=? AND shot_id=?",
+                        (str(clean_frames[i]), episode_id, shot.shot_id),
+                    )
+                db.set_shot_status(shot.shot_id, "voiced", unresolved_defects=[])
+
+            _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): animating borderless 16:9 clips + audio..."
+
+            async def _animate_and_mux(shot: ShotSpec, clean_kf: Path) -> None:
+                nonlocal shots_completed
+                raw_clip = clip_dir / f"{shot.shot_id}.mp4"
+                mux_clip = mux_dir / f"{shot.shot_id}_mux.mp4"
+                audio_path = audio_dir / f"{shot.shot_id}.wav"
+
+                if not (mux_clip.exists() and mux_clip.stat().st_size > 10000):
+                    hq_prompt = f"masterpiece, best quality, {shot.visual_prompt}, {LOCKED_STYLE}, borderless"
+                    hq_neg = f"comic, 4 panels, manga grid, split screen, border, {LOCKED_NEGATIVE}"
+                    anim_shot = shot.model_copy(update={"visual_prompt": hq_prompt, "negative_prompt": hq_neg})
+                    if not (raw_clip.exists() and raw_clip.stat().st_size > 10000):
+                        await pool.animate_shot(anim_shot, clean_kf, raw_clip)
+                        detect_temporal_spike_frames(raw_clip)
+                    await mux_single_shot(cfg, raw_clip, audio_path, mux_clip)
+
+                db.set_shot_video(shot.shot_id, str(mux_clip))
+                shots_completed += 1
+                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): {shots_completed}/{total_shots} clips done..."
+
+            for i, (s, kf) in enumerate(zip(sc_shots, clean_frames), start=1):
+                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): animating clip {i}/{len(sc_shots)}..."
+                await _animate_and_mux(s, kf)
 
         _RENDER_TASKS[key] = "6/6 Mastering final episode (-14 LUFS)..."
         await assemble_episode(cfg, shot_list, ep_dir, db)
         _RENDER_TASKS[key] = "completed"
     except Exception as exc:
+        import traceback
+        traceback.print_exc()
         _RENDER_TASKS[key] = f"error: {exc}"
 
 
@@ -374,6 +494,11 @@ HTML_PAGE = """<!doctype html>
   </div>
   <div>
     <div class="panel">
+      <h3 style="margin-top:0">Episode Cast &amp; Character Sheets (<span id="castCount">0</span> characters)</h3>
+      <div id="castLineupBox" style="margin-bottom:10px"></div>
+      <div id="castGrid" class="grid" style="margin-bottom:16px"></div>
+      <h3 style="margin-top:0">Anime Production Storyboard Sheets (6-Panel Sequence Pages)</h3>
+      <div id="sbPagesGrid" class="grid" style="margin-bottom:16px"></div>
       <h3 style="margin-top:0">Episode Script</h3>
       <pre id="scriptBox" style="white-space:pre-wrap;font-size:12px;color:#c9d1d9;max-height:260px;overflow-y:auto;background:#0d1117;padding:10px;border-radius:6px;border:1px solid #30363d;margin-bottom:16px">Loading script...</pre>
       <h3 style="margin-top:0">Storyboard, Critic QC & Live Clips (<span id="shotCount">0</span> shots)</h3>
@@ -402,7 +527,30 @@ async function loadState() {
     document.getElementById('logJson').value = JSON.stringify(data.sample_log, null, 2);
   }
   document.getElementById('statusBanner').textContent = 'Pipeline: ' + data.render_status;
+  if (data.episode_characters) {
+    const chars = data.episode_characters;
+    document.getElementById('castCount').textContent = chars.length;
+    const lineupUrl = chars.find(c => c.lineup_url)?.lineup_url;
+    document.getElementById('castLineupBox').innerHTML = lineupUrl
+      ? `<details><summary style="cursor:pointer;font-size:12px;color:#58a6ff">View Full Cast Lineup Sheet</summary><img src="${lineupUrl}?t=${Date.now()}" style="max-height:240px;object-fit:contain" /></details>`
+      : '';
+    document.getElementById('castGrid').innerHTML = chars.map(c => `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>${c.name}</strong>
+          <span class="badge" style="background:${c.in_episode ? '#238636' : '#30363d'}">${c.in_episode ? 'IN EPISODE' : 'CAST'} · ${c.character_id}</span>
+        </div>
+        ${c.portrait_url ? `<img src="${c.portrait_url}?t=${Date.now()}" style="max-height:210px;object-fit:cover" />` : ''}
+        <p style="font-size:11px;color:#8b949e;margin:6px 0 0">${c.visual_description}</p>
+      </div>
+    `).join('');
+  }
   if (data.script) document.getElementById('scriptBox').textContent = JSON.stringify(data.script, null, 2);
+  if (data.storyboard_pages && data.storyboard_pages.length) {
+    document.getElementById('sbPagesGrid').innerHTML = data.storyboard_pages.map((u, i) =>
+      `<div class="card"><strong>${u.split('/').pop().replace('.png','').toUpperCase()}</strong><img src="${u}?t=${Date.now()}" /></div>`
+    ).join('');
+  }
   if (data.master_url) {
   window._lastStatus = data.render_status;
     document.getElementById('masterBox').innerHTML = `<p style="color:#7ee787;font-size:12px">Master Ready:</p><video controls src="${data.master_url}"></video><div style="margin-top:6px"><a href="${data.master_url}" target="_blank" download="ep01_master.mp4" style="color:#58a6ff;font-size:13px;font-weight:600">Open / Download Master MP4</a></div>`;

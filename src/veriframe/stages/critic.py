@@ -77,10 +77,11 @@ async def plan_next_shot_continuity(
     next_shot: ShotSpec,
     bible: ShowBible,
     prev_clip_exit_frame: str | Path | None = None,
+    storyboard_page_path: str | Path | None = None,
 ) -> tuple[Path | None, float, str]:
-    """Have the Vision Critic inspect the previous clip's exit frame + character mockups BEFORE rendering."""
     char_map = {c.character_id: c for c in bible.characters}
     char_refs: list[Path] = []
+    panel_refs: list[Path] = []
     char_descs: list[str] = []
 
     for cid in next_shot.characters_present:
@@ -89,15 +90,25 @@ async def plan_next_shot_continuity(
             continue
         char_descs.append(f"- {c.name} ({cid}): {c.visual_description}")
         for r in c.reference_images[:1]:
-            if Path(r).exists():
-                char_refs.append(Path(r))
+            rp = Path(r)
+            if rp.exists() and rp not in char_refs:
+                char_refs.append(rp)
+            pc = rp.parent / "panels" / f"{cid}.png"
+            if pc.exists():
+                panel_refs.append(pc)
 
     prev_path = (
         Path(prev_clip_exit_frame)
         if prev_clip_exit_frame and Path(prev_clip_exit_frame).exists()
         else None
     )
-    default_ref = prev_path or (char_refs[0] if char_refs else None)
+    sb_path = (
+        Path(storyboard_page_path)
+        if storyboard_page_path and Path(storyboard_page_path).exists()
+        else None
+    )
+    char_ref = panel_refs[0] if panel_refs else (char_refs[0] if char_refs else None)
+    default_ref = prev_path or char_ref
     default_denoise = 0.58 if prev_path else 0.70
 
     if default_ref is None:
@@ -107,32 +118,30 @@ async def plan_next_shot_continuity(
     guide: list[str] = []
     if prev_path:
         images.append(str(prev_path))
-        guide.append(f"Image {len(images)}: Final exit frame from the immediately preceding video clip.")
+        guide.append(f"Image {len(images)}: Immediately preceding shot frame in this scene.")
+    if sb_path:
+        images.append(str(sb_path))
+        guide.append(f"Image {len(images)}: 6-Panel Anime Production Storyboard Page showing sequence flow.")
     for ref in char_refs:
         images.append(str(ref))
-        guide.append(f"Image {len(images)}: Canonical character mockup sheet ({ref.stem}).")
+        guide.append(f"Image {len(images)}: Labeled Cast Lineup Sheet ({ref.name}).")
 
-    prompt = f"""{chr(10).join(guide)}
-
-Show Style: {bible.style_prompt}
-Characters in Next Shot:
-{chr(10).join(char_descs) or '- Environment/establishing shot'}
-
-Next Shot Spec:
-- Shot ID: {next_shot.shot_id} (Scene: {next_shot.scene_id})
-- Framing: {next_shot.framing} | Camera: {next_shot.camera_motion}
-- Draft Visual Prompt: {next_shot.visual_prompt}
-
-Inspect the previous clip's exit frame and the character mockups. Write a locked_visual_prompt that keeps character outfits, hair, lighting, and 1880s western anime setting strictly consistent with the images (never invent modern items, monitors, visors, or comic panels). Decide whether to condition on the previous clip's exit frame or the character sheet."""
+    prompt = (
+        f"{chr(10).join(guide)}\n"
+        f"Locked Art Style: {bible.style_prompt}\n"
+        f"Characters Present:\n{chr(10).join(char_descs) or '- Environment shot'}\n"
+        f"Next Shot: {next_shot.shot_id} ({next_shot.framing}, {next_shot.camera_motion})\n"
+        f"Draft Prompt: {next_shot.visual_prompt}\n"
+        "Maintain the exact Heavenly Delusion anime art style, character outfits, hair, lighting, and 1880s setting. "
+        "Describe ONLY a single clean borderless 16:9 anime frame with NO panel borders, camera arrows, or text boxes. "
+        "Return valid ContinuityPlan JSON only."
+    )
 
     client = AsyncClient(host=cfg.ollama_url)
-    chat_kwargs = dict(
+    kw = dict(
         model=cfg.models.critic_vlm,
         messages=[
-            {
-                "role": "system",
-                "content": "You are an anime continuity director. Return valid ContinuityPlan JSON only.",
-            },
+            {"role": "system", "content": "You are an anime continuity director. Return valid ContinuityPlan JSON only."},
             {"role": "user", "content": prompt, "images": images},
         ],
         format=ContinuityPlan.model_json_schema(),
@@ -140,31 +149,23 @@ Inspect the previous clip's exit frame and the character mockups. Write a locked
     )
     try:
         try:
-            resp = await client.chat(**chat_kwargs, think=False)
+            resp = await client.chat(**kw, think=False)
         except TypeError:
-            resp = await client.chat(**chat_kwargs)
-
-        raw = (resp.message.content or "").strip()
-        raw = re.sub(r"<think>[\s\S]*?</think>", "", raw).strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```(?:json)?\s*|\s*```\$", "", raw).strip()
+            resp = await client.chat(**kw)
+        raw = re.sub(r"<think>[\s\S]*?</think>", "", (resp.message.content or "")).strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
         if raw and not raw.startswith("{"):
             m = re.search(r"\{[\s\S]*\}", raw)
             if m:
                 raw = m.group(0)
-
         plan = ContinuityPlan.model_validate_json(raw)
-        chosen_ref = (
-            prev_path
-            if (plan.use_prev_exit_frame and prev_path)
-            else (char_refs[0] if char_refs else prev_path)
-        )
-        locked_prompt = (
+        chosen = prev_path if (plan.use_prev_exit_frame and prev_path) else (char_ref or prev_path)
+        lp = (
             plan.locked_visual_prompt
             if bible.style_prompt in plan.locked_visual_prompt
             else f"{bible.style_prompt}, {plan.locked_visual_prompt}"
         )
-        return chosen_ref, plan.denoise_strength, locked_prompt
+        return chosen, plan.denoise_strength, lp
     except Exception:
         return default_ref, default_denoise, next_shot.visual_prompt
 
@@ -335,10 +336,10 @@ async def tier2_vlm_audit(
         if not char:
             continue
         for ref_img in char.reference_images[:1]:
-            if Path(ref_img).exists():
+            if Path(ref_img).exists() and ref_img not in image_inputs:
                 image_inputs.append(ref_img)
                 ref_notes.append(
-                    f"Image {len(image_inputs)}: Reference sheet for {char.name} ({char.visual_description})."
+                    f"Image {len(image_inputs)}: Labeled Episode 1 Cast Lineup Sheet ({ref_img}). Match character build and outfit to their labeled portrait."
                 )
 
     if prev_frame_path and Path(prev_frame_path).exists():

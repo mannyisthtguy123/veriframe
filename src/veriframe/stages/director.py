@@ -1,4 +1,6 @@
 from __future__ import annotations
+from veriframe.stages.storyboard_sheet import LOCKED_NEGATIVE, format_shot_template
+import re
 
 import asyncio
 import json
@@ -63,7 +65,7 @@ Ensure every dialogue line from the scene is assigned to a shot's dialogue_text 
             messages=[
                 {"role": "system", "content": SYSTEM_DIRECTOR},
                 {"role": "user", "content": prompt},
-                {"role": "user", "content": "IMPORTANT: Output strictly 3 to 5 shots for this scene. Keep each visual_prompt concise (15-30 words max) and NEVER repeat words or comma-separated tags."},
+                {"role": "user", "content": "IMPORTANT: Output strictly 3 to 4 shots for this scene. Keep each visual_prompt strictly 15-24 words of concrete visual tags ONLY (who, action, 1880s setting, lighting) from the script—NO prose essays or style boilerplate and NEVER repeat words or comma-separated tags."},
             ],
             format=SceneShots.model_json_schema(),
             options={"temperature": 0.4, "repeat_penalty": 1.25, "num_ctx": 16384, "num_predict": 3072},
@@ -73,12 +75,15 @@ Ensure every dialogue line from the scene is assigned to a shot's dialogue_text 
         # Enforce Show Bible style & negative prompt consistently on every shot
         for shot in parsed.shots:
             if bible.style_prompt not in shot.visual_prompt:
-                shot.visual_prompt = f"{bible.style_prompt}, {shot.visual_prompt}"
+                shot.visual_prompt = " ".join(re.sub(r"(creating|showcasing|effectively|maintaining|ensuring|enhancing|conveying)\\b.*", "", shot.visual_prompt, flags=re.I).split()[:20])
             if bible.negative_prompt and bible.negative_prompt not in shot.negative_prompt:
                 shot.negative_prompt = (
                     f"{bible.negative_prompt}, {shot.negative_prompt}".strip(", ")
                 )
-        return parsed.shots
+        for sh in parsed.shots:
+            sh.visual_prompt = format_shot_template(sh, scene, bible)
+            sh.negative_prompt = LOCKED_NEGATIVE
+    return parsed.shots
 
 
 async def _direct_scene(*args, **kwargs):

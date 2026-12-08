@@ -32,30 +32,14 @@ def clean_visual_words(text: str, max_words: int = 12) -> str:
 
 
 def format_shot_template(shot: ShotSpec, scene: Any, bible: ShowBible) -> str:
-    """Deterministic shot template: [framing], [character], [unique action], [environment], [lighting]."""
-    framing = f"{shot.framing.replace('_', ' ')} shot"
-    raw = shot.visual_prompt.lower()
-    who = ""
-    for cid, tags in CHAR_TAGS.items():
-        if cid in shot.characters_present or cid in raw:
-            who = tags
-            break
-
-    loc_raw = getattr(scene, "location", None) or "1880s wooden saloon"
-    light_raw = getattr(scene, "lighting", None) or "dim flickering lantern light"
-    env = clean_visual_words(loc_raw, 4)
-    light = clean_visual_words(light_raw, 4)
-
-    # Strip duplicated location/character preamble to isolate the shot's unique visual beat
-    cleaned = re.sub(r"^(wide|medium|close[ -]?up|over[ -]?the[ -]?shoulder)\s+shot[,\s]*", "", shot.visual_prompt, flags=re.I)
-    for strip_phrase in (loc_raw, light_raw, "1880s frontier town", "Caleb fourteen-year-old frontier orphan boy messy black hair amber-gray eyes tattered"):
-        cleaned = re.sub(re.escape(strip_phrase), "", cleaned, flags=re.I)
-    action = clean_visual_words(cleaned, 10)
-    if not action and shot.dialogue_text:
-        action = clean_visual_words(shot.dialogue_text, 8)
-
-    parts = [framing, who, action, env, light]
-    return " ".join(", ".join(p for p in parts if p).split()[:26])
+    """Preserve the action and all visible cast; never truncate by word count."""
+    parts = [shot.visual_prompt.strip(), f"Location: {scene.location}",
+             f"Lighting: {scene.lighting}"]
+    for char in bible.characters:
+        if char.character_id in shot.characters_present:
+            parts.append(f"{char.name}: {char.visual_description}")
+    parts.extend([bible.style_prompt, "single continuous borderless image, no text"])
+    return ", ".join(dict.fromkeys(p for p in parts if p))
 
 
 def build_shot_manga_storyboard_prompt(

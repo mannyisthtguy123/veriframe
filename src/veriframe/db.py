@@ -78,6 +78,12 @@ class StateDB:
         duration_sec: float,
     ) -> None:
         with self._connect() as conn:
+            previous = conn.execute("SELECT episode_id, prompt_hash FROM shots WHERE shot_id=?", (shot_id,)).fetchone()
+            if previous and previous["episode_id"] != episode_id:
+                raise ValueError(f"Shot ID {shot_id} is already used in another episode")
+            if previous and previous["prompt_hash"] != prompt_hash:
+                conn.execute("DELETE FROM defect_attempts WHERE shot_id=?", (shot_id,))
+                conn.execute("UPDATE shots SET best_score=0, best_frame_path=NULL, video_path=NULL, audio_path=NULL, unresolved_defects='[]' WHERE shot_id=?", (shot_id,))
             conn.execute(
                 """
                 INSERT INTO shots (shot_id, episode_id, scene_id, prompt_hash, duration_sec, updated_at)
@@ -210,3 +216,8 @@ class StateDB:
                 """,
                 (video_path, _utc_now(), shot_id),
             )
+
+    def reset_visuals(self, shot_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM defect_attempts WHERE shot_id=?", (shot_id,))
+            conn.execute("UPDATE shots SET best_score=0, best_frame_path=NULL, video_path=NULL, unresolved_defects='[]', status='voiced' WHERE shot_id=?", (shot_id,))

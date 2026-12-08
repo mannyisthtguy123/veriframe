@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, HTTPException
@@ -10,16 +9,13 @@ from fastapi.staticfiles import StaticFiles
 from ollama import AsyncClient
 from pydantic import BaseModel, Field
 
-from veriframe.backends.comfy import ComfyWorkerPool
 from veriframe.config import RunPodConfig, load_config
 from veriframe.db import StateDB, hash_payload
 from veriframe.schema import EpisodeScript, ShotList, ShotSpec, ShowBible, WorkLogEntry
-from veriframe.stages.audio import generate_episode_audio
-from veriframe.stages.critic import detect_temporal_spike_frames, extract_last_frame, plan_next_shot_continuity, verify_and_repair_frame
 from veriframe.stages.director import direct_episode
-from veriframe.stages.editor import assemble_episode, mux_single_shot
-from veriframe.stages.storyboard_sheet import build_clean_animation_prompt, build_shot_manga_storyboard_prompt
 from veriframe.stages.scriptwriter import write_episode_script
+from veriframe.production import render_episode
+from veriframe.jobs import production_lease
 
 Path("workspace/shows").mkdir(parents=True, exist_ok=True)
 
@@ -27,6 +23,39 @@ app = FastAPI(title="VeriFrame Studio")
 app.mount("/media", StaticFiles(directory="workspace"), name="media")
 
 _RENDER_TASKS: dict[str, str] = {}
+_ACTIVE_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _launch_job(key: str, factory) -> None:
+    lease = production_lease()
+    try:
+        lease.__enter__()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    async def run():
+        try:
+            await factory()
+        except asyncio.CancelledError:
+            _RENDER_TASKS[key] = "stopped"
+            raise
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            _RENDER_TASKS[key] = f"error: {exc}"
+        finally:
+            _ACTIVE_TASKS.pop(key, None)
+
+    _RENDER_TASKS[key] = "starting"
+    task = asyncio.create_task(run())
+    _ACTIVE_TASKS[key] = task
+    def release(done):
+        _ACTIVE_TASKS.pop(key, None)
+        if done.cancelled():
+            _RENDER_TASKS[key] = "stopped"
+        lease.__exit__(None, None, None)
+    task.add_done_callback(release)
+
 
 
 class DirectorChatRequest(BaseModel):
@@ -50,6 +79,7 @@ class ShotPatchRequest(BaseModel):
 class RenderLaunchRequest(BaseModel):
     worker_urls: list[str] = Field(default_factory=list)
     tts_url: str = "http://127.0.0.1:8020"
+    mode: Literal["frame", "shot", "scene", "episode"] = "frame"
 
 
 def _to_media_url(local_path: str | None) -> str | None:
@@ -115,7 +145,8 @@ def get_episode_state(show_id: str, episode_id: str) -> dict:
         for r in rows:
             item = dict(r)
             item["frame_url"] = _to_media_url(item.get("best_frame_path"))
-            item["video_url"] = _to_media_url(item.get("video_path"))
+            mux = ep_dir / "muxed_shots" / f"{item['shot_id']}_mux.mp4"
+            item["video_url"] = _to_media_url(str(mux)) if item.get("video_path") and mux.exists() else _to_media_url(item.get("video_path"))
             db_rows[item["shot_id"]] = item
 
     sb_dir = ep_dir / "storyboard_pages"
@@ -190,256 +221,147 @@ async def _background_plan(show_id: str, episode_id: str, work_log: WorkLogEntry
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/plan")
 async def plan_episode(show_id: str, episode_id: str, work_log: WorkLogEntry) -> dict:
     key = f"{show_id}:{episode_id}"
-    if _RENDER_TASKS.get(key, "").startswith(("1/2", "2/2")):
-        return {"status": "already_running", "render_status": _RENDER_TASKS[key]}
-    _RENDER_TASKS[key] = "1/2 Scriptwriter: drafting Episode 1 script..."
-    asyncio.create_task(_background_plan(show_id, episode_id, work_log))
+    _launch_job(key, lambda: _background_plan(show_id, episode_id, work_log))
     return {"status": "started", "render_status": _RENDER_TASKS[key]}
 
 
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/director-chat")
 async def director_chat(show_id: str, episode_id: str, req: DirectorChatRequest) -> dict:
-    cfg = _get_cfg()
-    show_dir = Path("workspace/shows") / show_id
-    ep_dir = show_dir / episode_id
-    shot_list_path = ep_dir / "shot_list.json"
-    if not shot_list_path.exists():
-        raise HTTPException(status_code=400, detail="Generate a shot list first.")
+    lease = production_lease()
+    try:
+        lease.__enter__()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        cfg = _get_cfg()
+        show_dir = Path("workspace/shows") / show_id
+        ep_dir = show_dir / episode_id
+        shot_list_path = ep_dir / "shot_list.json"
+        if not shot_list_path.exists():
+            raise HTTPException(status_code=400, detail="Generate a shot list first.")
 
-    bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
-    shot_list = ShotList.model_validate_json(shot_list_path.read_text(encoding="utf-8"))
-    db = StateDB(show_dir / "state.db")
+        bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
+        shot_list = ShotList.model_validate_json(shot_list_path.read_text(encoding="utf-8"))
+        db = StateDB(show_dir / "state.db")
 
-    subset = (
-        [s for s in shot_list.shots if s.shot_id in req.target_shot_ids]
-        if req.target_shot_ids
-        else shot_list.shots[:12]
-    )
+        subset = (
+            [s for s in shot_list.shots if s.shot_id in req.target_shot_ids]
+            if req.target_shot_ids
+            else shot_list.shots[:12]
+        )
 
-    client = AsyncClient(host=cfg.ollama_url)
-    prompt = f"""Show Style: {bible.style_prompt}
-Director Note from Showrunner: {req.message}
+        client = AsyncClient(host=cfg.ollama_url)
+        prompt = f"""Show Style: {bible.style_prompt}
+    Director Note from Showrunner: {req.message}
 
-Current Shots Under Review:
-{ShotList(episode_id=episode_id, shots=subset).model_dump_json(indent=2)}
+    Current Shots Under Review:
+    {ShotList(episode_id=episode_id, shots=subset).model_dump_json(indent=2)}
 
-Revise ONLY the shots needed to satisfy the showrunner's note while preserving valid shot_id and scene_id values."""
+    Revise ONLY the shots needed to satisfy the showrunner's note while preserving valid shot_id and scene_id values."""
 
-    resp = await client.chat(
-        think=False,
-        model=cfg.models.director,
-        messages=[
-            {
-                "role": "system",
-                "content": "You are an anime episode director collaborating live with the showrunner. Apply requested camera, pacing, dialogue, or render_tier ('workhorse' vs 'hero') edits cleanly.",
-            },
-            {"role": "user", "content": prompt},
-        ],
-        format=DirectorRevisionResponse.model_json_schema(),
-        options={"temperature": 0.4, "num_ctx": 24576, "num_predict": 12288},
-    )
-    revision = DirectorRevisionResponse.model_validate_json(resp.message.content)
-    updates_by_id = {s.shot_id: s for s in revision.updated_shots}
+        resp = await client.chat(
+            keep_alive=0,
+            think=False,
+            model=cfg.models.director,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are an anime episode director collaborating live with the showrunner. Apply requested camera, pacing, dialogue, or render_tier ('workhorse' vs 'hero') edits cleanly.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            format=DirectorRevisionResponse.model_json_schema(),
+            options={"temperature": 0.4, "num_ctx": 24576, "num_predict": 12288},
+        )
+        revision = DirectorRevisionResponse.model_validate_json(resp.message.content)
+        updates_by_id = {s.shot_id: s for s in revision.updated_shots}
 
-    for idx, existing in enumerate(shot_list.shots):
-        if existing.shot_id in updates_by_id:
-            revised = updates_by_id[existing.shot_id]
-            shot_list.shots[idx] = revised
-            db.upsert_shot(
-                shot_id=revised.shot_id,
-                episode_id=episode_id,
-                scene_id=revised.scene_id,
-                prompt_hash=hash_payload(revised.model_dump()),
-                duration_sec=revised.duration_sec,
-            )
+        for idx, existing in enumerate(shot_list.shots):
+            if existing.shot_id in updates_by_id:
+                revised = updates_by_id[existing.shot_id]
+                shot_list.shots[idx] = revised
+                db.upsert_shot(
+                    shot_id=revised.shot_id,
+                    episode_id=episode_id,
+                    scene_id=revised.scene_id,
+                    prompt_hash=hash_payload(revised.model_dump()),
+                    duration_sec=revised.duration_sec,
+                )
 
-    shot_list_path.write_text(shot_list.model_dump_json(indent=2), encoding="utf-8")
-    return {
-        "director_reply": revision.director_reply,
-        "updated_count": len(updates_by_id),
-        "shot_list": shot_list.model_dump(),
-    }
+        shot_list_path.write_text(shot_list.model_dump_json(indent=2), encoding="utf-8")
+        return {
+            "director_reply": revision.director_reply,
+            "updated_count": len(updates_by_id),
+            "shot_list": shot_list.model_dump(),
+        }
+    finally:
+        lease.__exit__(None, None, None)
+
 
 
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/shots/{shot_id}")
 def patch_shot(show_id: str, episode_id: str, shot_id: str, patch: ShotPatchRequest) -> dict:
-    show_dir = Path("workspace/shows") / show_id
-    ep_dir = show_dir / episode_id
-    shot_list_path = ep_dir / "shot_list.json"
-    shot_list = ShotList.model_validate_json(shot_list_path.read_text(encoding="utf-8"))
-    db = StateDB(show_dir / "state.db")
-
-    for shot in shot_list.shots:
-        if shot.shot_id == shot_id:
-            for field, val in patch.model_dump(exclude_none=True).items():
-                setattr(shot, field, val)
-            db.upsert_shot(
-                shot_id=shot.shot_id,
-                episode_id=episode_id,
-                scene_id=shot.scene_id,
-                prompt_hash=hash_payload(shot.model_dump()),
-                duration_sec=shot.duration_sec,
-            )
-            shot_list_path.write_text(shot_list.model_dump_json(indent=2), encoding="utf-8")
-            return {"ok": True, "shot": shot.model_dump()}
-
-    raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
-
-
-async def _background_render(
-    show_id: str, episode_id: str, worker_urls: list[str] | None, tts_url: str
-) -> None:
-    key = f"{show_id}:{episode_id}"
+    lease = production_lease()
     try:
-        import numpy as np
-        from PIL import Image, ImageDraw
-        from veriframe.stages.audio import get_wav_duration
-        from veriframe.stages.editor import mux_single_shot
-        from veriframe.stages.storyboard_sheet import LOCKED_NEGATIVE, LOCKED_STYLE
-
-        cfg = _get_cfg()
+        lease.__enter__()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
         show_dir = Path("workspace/shows") / show_id
         ep_dir = show_dir / episode_id
-        bible = ShowBible.model_validate_json((show_dir / "show_bible.json").read_text(encoding="utf-8"))
-        shot_list = ShotList.model_validate_json((ep_dir / "shot_list.json").read_text(encoding="utf-8"))
+        shot_list_path = ep_dir / "shot_list.json"
+        shot_list = ShotList.model_validate_json(shot_list_path.read_text(encoding="utf-8"))
         db = StateDB(show_dir / "state.db")
-        total_shots = len(shot_list.shots)
 
-        # Stage 3: Ensure dialogue WAV stems exist
-        audio_dir = ep_dir / "audio"
-        if all((audio_dir / f"{s.shot_id}.wav").exists() for s in shot_list.shots):
-            for s in shot_list.shots:
-                wav_p = audio_dir / f"{s.shot_id}.wav"
-                s.duration_sec = max(2.0, min(6.0, get_wav_duration(wav_p)))
-                db.set_shot_audio(s.shot_id, str(wav_p), s.duration_sec)
-            _RENDER_TASKS[key] = f"3/6 Audio stems ready ({total_shots}/{total_shots})"
-        else:
-            _RENDER_TASKS[key] = "3/6 Generating multi-voice dialogue stems..."
-            shot_list = await generate_episode_audio(cfg, bible, shot_list, ep_dir, db, tts_url=tts_url)
+        for shot in shot_list.shots:
+            if shot.shot_id == shot_id:
+                for field, val in patch.model_dump(exclude_none=True).items():
+                    setattr(shot, field, val)
+                db.upsert_shot(
+                    shot_id=shot.shot_id,
+                    episode_id=episode_id,
+                    scene_id=shot.scene_id,
+                    prompt_hash=hash_payload(shot.model_dump()),
+                    duration_sec=shot.duration_sec,
+                )
+                shot_list_path.write_text(shot_list.model_dump_json(indent=2), encoding="utf-8")
+                return {"ok": True, "shot": shot.model_dump()}
 
-        pool = ComfyWorkerPool(cfg, worker_urls=worker_urls)
-        sb_dir = ep_dir / "storyboard_pages"
-        kf_dir = ep_dir / "keyframes"
-        clip_dir = ep_dir / "clips"
-        mux_dir = ep_dir / "muxed_shots"
-        sb_dir.mkdir(parents=True, exist_ok=True)
-        kf_dir.mkdir(parents=True, exist_ok=True)
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
 
-        scenes_grouped: dict[str, list[ShotSpec]] = defaultdict(list)
-        for s in shot_list.shots:
-            scenes_grouped[s.scene_id].append(s)
 
-        total_scenes = len(scenes_grouped)
-        shots_completed = 0
+    finally:
+        lease.__exit__(None, None, None)
 
-        def _is_valid_frame(img_path: Path) -> bool:
-            if not (img_path.exists() and img_path.stat().st_size > 15000):
-                return False
-            with Image.open(img_path) as im:
-                arr = np.asarray(im.convert("RGB"), dtype=np.float32)
-                return float(arr.std()) > 18.0 and 15.0 < float(arr.mean()) < 240.0
-
-        def _compose_2x2_manga(frame_paths: list[Path], out_path: Path) -> None:
-            pw, ph, gap, border = 620, 350, 14, 16
-            canvas = Image.new("RGB", (border * 2 + pw * 2 + gap, border * 2 + ph * 2 + gap), (18, 20, 24))
-            draw = ImageDraw.Draw(canvas)
-            coords = [
-                (border, border),
-                (border + pw + gap, border),
-                (border, border + ph + gap),
-                (border + pw + gap, border + ph + gap),
-            ]
-            for i, (x, y) in enumerate(coords):
-                fp = frame_paths[i % len(frame_paths)]
-                with Image.open(fp) as im:
-                    panel = im.convert("RGB").resize((pw, ph), Image.Resampling.LANCZOS)
-                canvas.paste(panel, (x, y))
-                draw.rectangle([x - 2, y - 2, x + pw + 1, y + ph + 1], outline=(235, 238, 245), width=3)
-            canvas.save(out_path, format="PNG")
-
-        # Sequential Scene-by-Scene Production (1 scene at a time)
-        for sc_idx, (sc_id, sc_shots) in enumerate(scenes_grouped.items(), start=1):
-            _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): rendering high-res anime frames..."
-
-            async def _render_clean_frame(idx_in_scene: int, shot: ShotSpec) -> Path:
-                clean_kf = kf_dir / f"{shot.shot_id}_clean.png"
-                if not _is_valid_frame(clean_kf):
-                    hq_prompt = f"masterpiece, best quality, {shot.visual_prompt}, {LOCKED_STYLE}, borderless"
-                    hq_neg = f"comic, 4 panels, manga grid, split screen, border, sketch, monochrome, blank, {LOCKED_NEGATIVE}"
-                    hq_shot = shot.model_copy(update={"visual_prompt": hq_prompt, "negative_prompt": hq_neg})
-                    for attempt in range(3):
-                        await pool.render_keyframe(hq_shot, clean_kf, seed=9100 + sc_idx * 100 + idx_in_scene * 10 + attempt)
-                        if _is_valid_frame(clean_kf):
-                            break
-                if not _is_valid_frame(clean_kf):
-                    raise RuntimeError(
-                        f"{shot.shot_id}: image failed basic validation after retries; "
-                        "stopping before video generation."
-                    )
-                return clean_kf
-
-            clean_frames = []
-            for i, s in enumerate(sc_shots):
-                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): frame {i+1}/{len(sc_shots)}..."
-                clean_frames.append(await _render_clean_frame(i, s))
-
-            # Assemble true 4-panel manga storyboard sheet from the 4 real scene frames
-            for i, shot in enumerate(sc_shots):
-                ordered_4 = [clean_frames[(i + k) % len(clean_frames)] for k in range(4)]
-                manga_path = sb_dir / f"{shot.shot_id}_manga.png"
-                _compose_2x2_manga(ordered_4, manga_path)
-                # Display the actual single-frame input used for animation.
-                # No critic score has been calculated here.
-                import sqlite3
-                with sqlite3.connect(str(show_dir / "state.db")) as frame_db:
-                    frame_db.execute(
-                        "UPDATE shots SET best_frame_path=?, best_score=0.0 "
-                        "WHERE episode_id=? AND shot_id=?",
-                        (str(clean_frames[i]), episode_id, shot.shot_id),
-                    )
-                db.set_shot_status(shot.shot_id, "voiced", unresolved_defects=[])
-
-            _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): animating borderless 16:9 clips + audio..."
-
-            async def _animate_and_mux(shot: ShotSpec, clean_kf: Path) -> None:
-                nonlocal shots_completed
-                raw_clip = clip_dir / f"{shot.shot_id}.mp4"
-                mux_clip = mux_dir / f"{shot.shot_id}_mux.mp4"
-                audio_path = audio_dir / f"{shot.shot_id}.wav"
-
-                if not (mux_clip.exists() and mux_clip.stat().st_size > 10000):
-                    hq_prompt = f"masterpiece, best quality, {shot.visual_prompt}, {LOCKED_STYLE}, borderless"
-                    hq_neg = f"comic, 4 panels, manga grid, split screen, border, {LOCKED_NEGATIVE}"
-                    anim_shot = shot.model_copy(update={"visual_prompt": hq_prompt, "negative_prompt": hq_neg})
-                    if not (raw_clip.exists() and raw_clip.stat().st_size > 10000):
-                        await pool.animate_shot(anim_shot, clean_kf, raw_clip)
-                        detect_temporal_spike_frames(raw_clip)
-                    await mux_single_shot(cfg, raw_clip, audio_path, mux_clip)
-
-                db.set_shot_video(shot.shot_id, str(mux_clip))
-                shots_completed += 1
-                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): {shots_completed}/{total_shots} clips done..."
-
-            for i, (s, kf) in enumerate(zip(sc_shots, clean_frames), start=1):
-                _RENDER_TASKS[key] = f"Scene {sc_idx}/{total_scenes} ({sc_id}): animating clip {i}/{len(sc_shots)}..."
-                await _animate_and_mux(s, kf)
-
-        _RENDER_TASKS[key] = "6/6 Mastering final episode (-14 LUFS)..."
-        await assemble_episode(cfg, shot_list, ep_dir, db)
-        _RENDER_TASKS[key] = "completed"
-    except Exception as exc:
-        import traceback
-        traceback.print_exc()
-        _RENDER_TASKS[key] = f"error: {exc}"
+async def _background_render(show_id: str, episode_id: str,
+                             worker_urls: list[str] | None, tts_url: str,
+                             mode: str = "frame") -> None:
+    key = f"{show_id}:{episode_id}"
+    await render_episode(_get_cfg(), Path("workspace/shows") / show_id,
+        episode_id, worker_urls, tts_url, mode,
+        progress=lambda message: _RENDER_TASKS.__setitem__(key, message))
 
 
 @app.post("/api/shows/{show_id}/episodes/{episode_id}/render")
 async def start_render(show_id: str, episode_id: str, req: RenderLaunchRequest) -> dict:
     key = f"{show_id}:{episode_id}"
     workers = [u.strip() for u in req.worker_urls if u.strip()] or None
-    asyncio.create_task(_background_render(show_id, episode_id, workers, req.tts_url))
-    _RENDER_TASKS[key] = "starting"
-    return {"status": "started"}
+    _launch_job(key, lambda: _background_render(show_id, episode_id, workers, req.tts_url, req.mode))
+    return {"status": "started", "mode": req.mode}
+
+
+@app.post("/api/shows/{show_id}/episodes/{episode_id}/stop")
+async def stop_production(show_id: str, episode_id: str) -> dict:
+    key = f"{show_id}:{episode_id}"
+    task = _ACTIVE_TASKS.get(key)
+    if task is None:
+        return {"status": "not_running_in_this_server"}
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return {"status": "stopped"}
 
 
 HTML_PAGE = """<!doctype html>
@@ -476,6 +398,7 @@ HTML_PAGE = """<!doctype html>
   <div>
     <div class="panel">
       <h3 style="margin-top:0">1. Work Log → Script & Shot List</h3>
+      <label>Runtime (minutes): <input id="runtimeMinutes" type="number" min="4" max="5" step="0.1" value="4.5" /></label>
       <textarea id="logJson" rows="10" placeholder="Paste WorkLogEntry JSON..."></textarea>
       <button style="margin-top:8px;width:100%" onclick="generatePlan()">Generate Script & Director Shots</button>
     </div>
@@ -486,9 +409,16 @@ HTML_PAGE = """<!doctype html>
       <p id="dirReply" style="font-size:12px;color:#8b949e;margin-bottom:0"></p>
     </div>
     <div class="panel">
-      <h3 style="margin-top:0">3. RunPod Parallel Render</h3>
-      <input id="workersInput" style="width:100%;box-sizing:border-box" placeholder="ComfyUI URLs (comma-separated, blank = localhost:8188)" />
-      <button style="margin-top:8px;width:100%" onclick="launchRender()">Approve Storyboard & Render Episode</button>
+      <h3 style="margin-top:0">3. Sequential Production</h3>
+      <input id="workersInput" style="width:100%;box-sizing:border-box" placeholder="ComfyUI workers: http://127.0.0.1:8188,http://127.0.0.1:8189" />
+      <select id="renderMode" style="margin-top:8px;width:100%">
+        <option value="frame">Test first shot image</option>
+        <option value="shot">Test first shot clip</option>
+        <option value="scene">Test first connected scene</option>
+        <option value="episode">Render full episode</option>
+      </select>
+      <button style="margin-top:8px;width:100%" onclick="launchRender()">Run selected step</button>
+      <button class="secondary" style="margin-top:8px;width:100%" onclick="stopProduction()">Stop production</button>
       <div id="masterBox"></div>
     </div>
   </div>
@@ -507,6 +437,22 @@ HTML_PAGE = """<!doctype html>
   </div>
 </main>
 <script>
+async function checkedFetch(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    const data = await response.json();
+    document.getElementById('statusBanner').textContent = JSON.stringify(data.detail || data);
+    throw new Error(JSON.stringify(data.detail || data));
+  }
+  return response;
+}
+async function stopProduction() {
+  const show = document.getElementById('showSelect').value;
+  const ep = document.getElementById('epInput').value;
+  await checkedFetch(`/api/shows/${show}/episodes/${ep}/stop`, {method: 'POST'});
+  loadState();
+}
+
 async function init() {
   const res = await fetch('/api/shows');
   const data = await res.json();
@@ -514,9 +460,63 @@ async function init() {
   sel.innerHTML = data.shows.map(s => `<option value="${s}">${s}</option>`).join('');
   if (data.shows.length) loadState();
 }
+
+// VF_STABLE_REFRESH_V1
+let vfFetching = false;
+function vfSetHTML(id, html) {
+  const root = document.getElementById(id);
+  if (!root || root.dataset.vfHtml === html) return;
+  const selection = window.getSelection();
+  if (root.contains(document.activeElement) ||
+      (selection && !selection.isCollapsed &&
+       (root.contains(selection.anchorNode) || root.contains(selection.focusNode)))) return;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const key = n => n.nodeType === 1
+    ? (n.getAttribute('data-vf-key') || n.id ||
+       (/^(IMG|VIDEO|AUDIO)$/.test(n.tagName) ? n.tagName + ':' + n.getAttribute('src') : '')) : '';
+  function sync(old, fresh) {
+    if (old.nodeType !== fresh.nodeType || old.nodeName !== fresh.nodeName) {
+      old.replaceWith(fresh.cloneNode(true)); return;
+    }
+    if (old.nodeType !== 1) {
+      if (old.nodeValue !== fresh.nodeValue) old.nodeValue = fresh.nodeValue;
+      return;
+    }
+    // Browser-owned playback, expanded details and form state remain intact.
+    for (const attr of [...old.attributes]) {
+      if (attr.name === 'open' && old.tagName === 'DETAILS') continue;
+      if (!fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+    }
+    for (const attr of [...fresh.attributes]) {
+      if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
+    }
+    if (/^(VIDEO|AUDIO|INPUT|TEXTAREA|SELECT)$/.test(old.tagName)) return;
+    children(old, fresh);
+  }
+  function children(old, fresh) {
+    const available = [...old.childNodes];
+    const used = new Set();
+    [...fresh.childNodes].forEach((node, index) => {
+      const wanted = key(node);
+      let match = wanted ? available.find(n => !used.has(n) && key(n) === wanted)
+        : available.find(n => !used.has(n) && !key(n) && n.nodeName === node.nodeName);
+      if (!match) match = node.cloneNode(true);
+      used.add(match);
+      if (old.childNodes[index] !== match) old.insertBefore(match, old.childNodes[index] || null);
+      sync(match, node);
+    });
+    for (const node of available) if (!used.has(node)) node.remove();
+  }
+  children(root, template.content);
+  root.dataset.vfHtml = html;
+}
+
 async function loadState() {
+  if (vfFetching || document.hidden) return;
+  vfFetching = true;
+  try {
   if (Array.from(document.querySelectorAll('video')).some(v => !v.paused && !v.ended && v.readyState > 2)) return;
-  if (window._masterMounted && window._lastStatus === 'completed') return;
   const show = document.getElementById('showSelect').value;
   const ep = document.getElementById('epInput').value;
   if (!show) return;
@@ -531,40 +531,39 @@ async function loadState() {
     const chars = data.episode_characters;
     document.getElementById('castCount').textContent = chars.length;
     const lineupUrl = chars.find(c => c.lineup_url)?.lineup_url;
-    document.getElementById('castLineupBox').innerHTML = lineupUrl
-      ? `<details><summary style="cursor:pointer;font-size:12px;color:#58a6ff">View Full Cast Lineup Sheet</summary><img src="${lineupUrl}?t=${Date.now()}" style="max-height:240px;object-fit:contain" /></details>`
-      : '';
-    document.getElementById('castGrid').innerHTML = chars.map(c => `
+    vfSetHTML('castLineupBox', lineupUrl
+      ? `<details><summary style="cursor:pointer;font-size:12px;color:#58a6ff">View Full Cast Lineup Sheet</summary><img src="${lineupUrl}" style="max-height:240px;object-fit:contain" /></details>`
+      : '');
+    vfSetHTML('castGrid', chars.map(c => `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <strong>${c.name}</strong>
           <span class="badge" style="background:${c.in_episode ? '#238636' : '#30363d'}">${c.in_episode ? 'IN EPISODE' : 'CAST'} · ${c.character_id}</span>
         </div>
-        ${c.portrait_url ? `<img src="${c.portrait_url}?t=${Date.now()}" style="max-height:210px;object-fit:cover" />` : ''}
+        ${c.portrait_url ? `<img src="${c.portrait_url}" style="max-height:210px;object-fit:cover" />` : ''}
         <p style="font-size:11px;color:#8b949e;margin:6px 0 0">${c.visual_description}</p>
       </div>
-    `).join('');
+    `).join(''));
   }
-  if (data.script) document.getElementById('scriptBox').textContent = JSON.stringify(data.script, null, 2);
+  if (data.script) { const box = document.getElementById('scriptBox'); const text = JSON.stringify(data.script, null, 2); if (box.textContent !== text) box.textContent = text; }
   if (data.storyboard_pages && data.storyboard_pages.length) {
-    document.getElementById('sbPagesGrid').innerHTML = data.storyboard_pages.map((u, i) =>
-      `<div class="card"><strong>${u.split('/').pop().replace('.png','').toUpperCase()}</strong><img src="${u}?t=${Date.now()}" /></div>`
-    ).join('');
+    vfSetHTML('sbPagesGrid', data.storyboard_pages.map((u, i) =>
+      `<div class="card"><strong>${u.split('/').pop().replace('.png','').toUpperCase()}</strong><img src="${u}" /></div>`
+    ).join(''));
   }
   if (data.master_url) {
   window._lastStatus = data.render_status;
-    document.getElementById('masterBox').innerHTML = `<p style="color:#7ee787;font-size:12px">Master Ready:</p><video controls src="${data.master_url}"></video><div style="margin-top:6px"><a href="${data.master_url}" target="_blank" download="ep01_master.mp4" style="color:#58a6ff;font-size:13px;font-weight:600">Open / Download Master MP4</a></div>`;
+    vfSetHTML('masterBox', `<p style="color:#7ee787;font-size:12px">Master Ready:</p><video controls src="${data.master_url}"></video><div style="margin-top:6px"><a href="${data.master_url}" target="_blank" download="ep01_master.mp4" style="color:#58a6ff;font-size:13px;font-weight:600">Open / Download Master MP4</a></div>`);
   }
   if (data.master_url) window._masterMounted = true;
   const shots = data.shot_list ? data.shot_list.shots : [];
   document.getElementById('shotCount').textContent = shots.length;
   const db = data.db_shots || {};
-  document.getElementById('shotGrid').innerHTML = shots.map(s => {
+  vfSetHTML('shotGrid', shots.map(s => {
     const st = db[s.shot_id] || {};
-    const media = st.video_url
-      ? `<video controls src="${st.video_url}"></video>`
-      : (st.frame_url ? `<img src="${st.frame_url}" />` : '');
-    return `<div class="card">
+    const media = (st.frame_url ? `<img src="${st.frame_url}" />` : '')
+      + (st.video_url ? `<video controls src="${st.video_url}"></video>` : '');
+    return `<div class="card" data-vf-key="${s.shot_id}">
       <div style="display:flex;justify-content:space-between;align-items:center">
         <strong>${s.shot_id}</strong>
         <span class="badge ${s.render_tier}">${s.render_tier} · ${s.framing} · ${s.duration_sec}s</span>
@@ -574,23 +573,28 @@ async function loadState() {
       <p style="font-size:11px;color:#8b949e;margin:0">${s.visual_prompt}</p>
       ${media}
     </div>`;
-  }).join('');
+  }).join(''));
+  } catch (error) {
+    console.warn('Studio state update failed:', error);
+  } finally {
+    vfFetching = false;
+  }
 }
 async function generatePlan() {
   const show = document.getElementById('showSelect').value;
   const ep = document.getElementById('epInput').value;
   document.getElementById('statusBanner').textContent = 'Scriptwriter & Director running...';
-  await fetch(`/api/shows/${show}/episodes/${ep}/plan`, {
+  await checkedFetch(`/api/shows/${show}/episodes/${ep}/plan`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: document.getElementById('logJson').value
+    body: JSON.stringify({...JSON.parse(document.getElementById('logJson').value), target_runtime_minutes: Number(document.getElementById('runtimeMinutes').value)})
   });
   loadState();
 }
 async function sendDirectorNote() {
   const show = document.getElementById('showSelect').value;
   const ep = document.getElementById('epInput').value;
-  const res = await fetch(`/api/shows/${show}/episodes/${ep}/director-chat`, {
+  const res = await checkedFetch(`/api/shows/${show}/episodes/${ep}/director-chat`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({message: document.getElementById('dirNote').value})
@@ -603,14 +607,14 @@ async function launchRender() {
   const show = document.getElementById('showSelect').value;
   const ep = document.getElementById('epInput').value;
   const workers = document.getElementById('workersInput').value.split(',');
-  await fetch(`/api/shows/${show}/episodes/${ep}/render`, {
+  await checkedFetch(`/api/shows/${show}/episodes/${ep}/render`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({worker_urls: workers})
+    body: JSON.stringify({worker_urls: workers, mode: document.getElementById('renderMode').value})
   });
   loadState();
 }
-setInterval(loadState, 4000);
+setInterval(loadState, 8000);
 init();
 </script>
 </body>

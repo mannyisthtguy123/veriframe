@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import math
+import time
 import random
 import uuid
 from pathlib import Path
@@ -51,7 +53,7 @@ class ComfyWorkerPool:
                     urls.append("http://127.0.0.1:8189")
         self.urls = urls
         self.workflows_dir = Path(workflows_dir)
-        self._sem = asyncio.Semaphore(min(cfg.max_parallel_workers, max(1, len(self.urls))))
+        self._sem = asyncio.Semaphore(1)
         self._rr_index = 0
         self._client_id = str(uuid.uuid4())
 
@@ -90,10 +92,14 @@ class ComfyWorkerPool:
         output_path: str | Path,
         poll_interval: float = 0.75,
         timeout_sec: float = 7200.0,
+        local_images: dict[str, str | Path] | None = None,
     ) -> Path:
         async with self._sem:
             base_url = self._next_url()
             async with httpx.AsyncClient(timeout=60.0) as client:
+                for token, path in (local_images or {}).items():
+                    uploaded = await self._upload_image(client, base_url, path)
+                    workflow = _inject_placeholders(workflow, {token: uploaded})
                 res = await client.post(
                     f"{base_url}/prompt",
                     json={"prompt": workflow, "client_id": self._client_id},
@@ -101,28 +107,38 @@ class ComfyWorkerPool:
                 res.raise_for_status()
                 prompt_id = res.json()["prompt_id"]
 
-                elapsed = 0.0
+                deadline = time.monotonic() + timeout_sec
                 history_entry: dict[str, Any] | None = None
-                while elapsed < timeout_sec:
-                    await asyncio.sleep(poll_interval)
-                    elapsed += poll_interval
-                    hist_res = await client.get(f"{base_url}/history/{prompt_id}")
-                    hist_res.raise_for_status()
-                    payload = hist_res.json()
-                    if prompt_id in payload:
-                        history_entry = payload[prompt_id]
-                        break
-
-                if history_entry is None:
-                    raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout_sec}s")
+                try:
+                    while time.monotonic() < deadline:
+                        await asyncio.sleep(poll_interval)
+                        hist_res = await client.get(f"{base_url}/history/{prompt_id}")
+                        hist_res.raise_for_status()
+                        payload = hist_res.json()
+                        if prompt_id in payload:
+                            history_entry = payload[prompt_id]
+                            break
+                    if history_entry is None:
+                        raise TimeoutError(f"ComfyUI job {prompt_id} timed out")
+                    if history_entry.get("status", {}).get("status_str") == "error":
+                        raise RuntimeError(f"ComfyUI failed: {history_entry.get('status')}")
+                except BaseException:
+                    # Cancel only this request, not other users' queued work.
+                    await client.post(f"{base_url}/queue", json={"delete": [prompt_id]})
+                    queue = (await client.get(f"{base_url}/queue")).json()
+                    if any(job[1] == prompt_id for job in queue.get("queue_running", [])):
+                        await client.post(f"{base_url}/interrupt")
+                    raise
 
                 artifact: dict[str, str] | None = None
                 for node_out in history_entry.get("outputs", {}).values():
                     for media_key in ("gifs", "videos", "images"):
                         items = node_out.get(media_key)
                         if items:
-                            artifact = items[0]
-                            break
+                            artifact = next((item for item in items
+                                if Path(item.get("filename", "")).suffix.lower() == Path(output_path).suffix.lower()), None)
+                            if artifact:
+                                break
                     if artifact:
                         break
 
@@ -144,7 +160,13 @@ class ComfyWorkerPool:
 
                 dest = Path(output_path)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(file_res.content)
+                temporary = dest.with_suffix(dest.suffix + ".part")
+                temporary.write_bytes(file_res.content)
+                temporary.replace(dest)
+                if self.cfg.render.release_comfy_memory:
+                    freed = await client.post(f"{base_url}/free", json={
+                        "unload_models": True, "free_memory": True})
+                    freed.raise_for_status()
                 return dest
 
     async def render_keyframe(
@@ -198,18 +220,12 @@ class ComfyWorkerPool:
         seed: int | None = None,
     ) -> Path:
         """Generate a keyframe anchored to a previous clip's exit frame or character sheet."""
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            uploaded = [
-                await self._upload_image(client, u, reference_image_path) for u in self.urls
-            ]
-        remote_ref = uploaded[0]
-
         raw = self._load_workflow("keyframe_continuity.json")
         wf = _inject_placeholders(
             copy.deepcopy(raw),
             {
                 "__MODEL__": self.cfg.models.image_gen,
-                "__REF_IMAGE__": remote_ref,
+
                 "__PROMPT__": shot.visual_prompt,
                 "__NEGATIVE_PROMPT__": shot.negative_prompt,
                 "__WIDTH__": self.cfg.render.width,
@@ -218,7 +234,7 @@ class ComfyWorkerPool:
                 "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
             },
         )
-        return await self._run_graph(wf, output_path)
+        return await self._run_graph(wf, output_path, local_images={"__REF_IMAGE__": reference_image_path})
 
     async def inpaint_region(
         self,
@@ -230,24 +246,20 @@ class ComfyWorkerPool:
         output_dir: str | Path = "workspace/repairs",
     ) -> Path:
         """Matches critic.py InpaintCallback signature for surgical bbox repair."""
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            imgs = [await self._upload_image(client, u, image_path) for u in self.urls]
-            masks = [await self._upload_image(client, u, mask_path) for u in self.urls]
-
-        raw = self._load_workflow("inpaint.json")
+        raw = self._load_workflow("inpaint_recovery.json")
         wf = _inject_placeholders(
             copy.deepcopy(raw),
             {
                 "__MODEL__": self.cfg.models.image_gen,
-                "__IMAGE__": imgs[0],
-                "__MASK__": masks[0],
+
+
                 "__PROMPT__": repair_prompt,
                 "__DENOISE__": denoise,
                 "__SEED__": random.randint(1, 2**31 - 1),
             },
         )
         out_path = Path(output_dir) / f"{image_path.stem}_repair{attempt_num}.png"
-        return await self._run_graph(wf, out_path)
+        return await self._run_graph(wf, out_path, local_images={"__IMAGE__": image_path, "__MASK__": mask_path})
 
     async def animate_shot(
         self,
@@ -263,19 +275,18 @@ class ComfyWorkerPool:
         anim_fps = 16 if is_hero else self.cfg.render.fps
         anim_w = 960 if is_hero else self.cfg.render.width
         anim_h = 544 if is_hero else self.cfg.render.height
-        raw_frames = max(25, int(round(shot.duration_sec * anim_fps)) + 1)
-        frame_count = min(97, raw_frames) if is_hero else raw_frames
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            uploaded = [await self._upload_image(client, u, keyframe_path) for u in self.urls]
+        if shot.duration_sec > self.cfg.render.segment_seconds + 0.001:
+            raise ValueError("Long shots must be rendered as sequential continuation segments.")
+        stride = 4 if is_hero else 8
+        frame_count = stride * math.ceil(shot.duration_sec * anim_fps / stride) + 1
 
         raw = self._load_workflow(wf_name)
-        motion_prompt = f"{shot.camera_motion}, {shot.visual_prompt}"
+        motion_prompt = f"{shot.camera_motion}. {shot.motion_prompt}"
         wf = _inject_placeholders(
             copy.deepcopy(raw),
             {
                 "__MODEL__": model_name,
-                "__IMAGE__": uploaded[0],
+
                 "__PROMPT__": motion_prompt,
                 "__NEGATIVE_PROMPT__": shot.negative_prompt,
                 "__WIDTH__": anim_w,
@@ -285,4 +296,4 @@ class ComfyWorkerPool:
                 "__SEED__": seed if seed is not None else random.randint(1, 2**31 - 1),
             },
         )
-        return await self._run_graph(wf, output_path)
+        return await self._run_graph(wf, output_path, local_images={"__IMAGE__": keyframe_path})

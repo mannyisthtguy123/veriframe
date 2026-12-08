@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-app = FastAPI(title="VeriFrame Qwen3-TTS Server")
+app = FastAPI(title="VeriFrame Multi-Voice TTS Server")
 
 MODEL_ID = os.getenv("TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 _TTS_MODEL = None
@@ -18,6 +18,7 @@ _TTS_FAILED = False
 
 
 class SpeechRequest(BaseModel):
+    instruct: str = ""
     model: str = MODEL_ID
     input: str
     voice: str = "dev"
@@ -45,10 +46,20 @@ def _load_tts():
         return None
 
 
+def _select_voices(voice_id: str) -> tuple[str, str]:
+    v = voice_id.lower().strip()
+    if v in ("ai_core", "vance"):
+        return "Aiden", "en-US-ChristopherNeural"
+    if v in ("silas", "barkeep"):
+        return "Eric", "en-US-GuyNeural"
+    if v in ("mara", "witness"):
+        return "Serena", "en-US-AriaNeural"
+    return "Ryan", "en-US-AndrewNeural"
+
+
 async def _edge_tts_wav(text: str, voice_id: str) -> bytes:
     import edge_tts
-    # Caleb (younger/tense) vs Vance (deep/gravelly hunter)
-    edge_voice = "en-US-ChristopherNeural" if voice_id in ("ai_core", "vance", "Vance") else "en-US-AndrewNeural"
+    _, edge_voice = _select_voices(voice_id)
     with tempfile.TemporaryDirectory() as tmpdir:
         mp3_path = Path(tmpdir) / "line.mp3"
         wav_path = Path(tmpdir) / "line.wav"
@@ -74,11 +85,12 @@ async def synthesize(req: SpeechRequest) -> Response:
             import numpy as np
             import soundfile as sf
 
-            speaker = "Aiden" if req.voice in ("ai_core", "vance", "Vance") else "Ryan"
+            qwen_speaker, _ = _select_voices(req.voice)
             wavs, sr = model.generate_custom_voice(
                 text=req.input,
                 language="English",
-                speaker=speaker,
+                speaker=qwen_speaker,
+                instruct=req.instruct,
             )
             audio_arr = np.asarray(wavs[0], dtype=np.float32)
             buf = io.BytesIO()
@@ -87,8 +99,11 @@ async def synthesize(req: SpeechRequest) -> Response:
         except Exception:
             traceback.print_exc()
 
-    wav_bytes = await _edge_tts_wav(req.input, req.voice)
-    return Response(content=wav_bytes, media_type="audio/wav")
+    from fastapi import HTTPException
+    raise HTTPException(
+        status_code=503,
+        detail="Qwen voice generation failed. Check /tmp/tts.log; no fallback voice was substituted."
+    )
 
 
 if __name__ == "__main__":

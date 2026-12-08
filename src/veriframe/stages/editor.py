@@ -22,7 +22,13 @@ async def _run_ffmpeg(args: list[str]) -> None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await proc.communicate()
+    try:
+        _, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.terminate()
+        await proc.communicate()
+        raise
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg failed: {stderr.decode('utf-8', errors='replace')}")
 
@@ -32,6 +38,7 @@ async def mux_single_shot(
     video_in: str | Path,
     audio_in: str | Path,
     mux_out: str | Path,
+    duration_sec: float | None = None,
 ) -> Path:
     """Mux a single animated clip with its WAV dialogue/room-tone stem immediately."""
     v_path = Path(video_in)
@@ -39,6 +46,13 @@ async def mux_single_shot(
     out_path = Path(mux_out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    from veriframe.stages.audio import get_wav_duration
+    spoken = get_wav_duration(a_path)
+    duration = duration_sec if duration_sec is not None else spoken + 0.35
+    if duration + 0.01 < spoken:
+        raise ValueError("Refusing to truncate dialogue during muxing")
+    if await probe_duration(v_path) + 0.10 < duration:
+        raise ValueError(f"Video is shorter than the required {duration:.2f}s")
     await _run_ffmpeg(
         [
             "-i",
@@ -60,7 +74,8 @@ async def mux_single_shot(
             "aac",
             "-b:a",
             "192k",
-            "-shortest",
+            "-af", "apad",
+            "-t", str(duration),
             str(out_path),
         ]
     )
@@ -87,7 +102,7 @@ async def assemble_episode(
 
         mux_out = mux_dir / f"{shot.shot_id}_mux.mp4"
         if not (mux_out.exists() and mux_out.stat().st_size > 10000):
-            await mux_single_shot(cfg, record["video_path"], record["audio_path"], mux_out)
+            await mux_single_shot(cfg, record["video_path"], record["audio_path"], mux_out, shot.duration_sec)
         muxed_paths.append(mux_out.resolve())
 
     concat_list = out_root / "concat_list.txt"
@@ -116,4 +131,33 @@ async def assemble_episode(
             str(master_out),
         ]
     )
+    duration = await probe_duration(master_out)
+    if not cfg.render.min_episode_seconds - 0.25 <= duration <= cfg.render.max_episode_seconds + 0.25:
+        raise ValueError(f"Master duration {duration:.2f}s is outside the configured runtime range")
     return master_out
+
+
+async def probe_duration(path: str | Path) -> float:
+    import json
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "json", str(path), stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE)
+    try:
+        stdout, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.terminate()
+        await proc.communicate()
+        raise
+    if proc.returncode:
+        raise RuntimeError(f"Unreadable video {path}: {stderr.decode()}")
+    return float(json.loads(stdout)["format"]["duration"])
+
+
+async def join_segments(paths: list[Path], output: Path) -> Path:
+    listing = output.with_suffix(".concat.txt")
+    listing.write_text("\n".join("file '" + str(p.resolve()).replace("'", "'\\''") + "'" for p in paths) + "\n")
+    await _run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(listing),
+                       "-c", "copy", str(output)])
+    return output

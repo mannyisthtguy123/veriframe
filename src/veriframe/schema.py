@@ -13,7 +13,7 @@ class WorkLogEntry(BaseModel):
     )
     funny_or_chaotic_moments: list[str] = Field(default_factory=list)
     raw_notes_or_excerpts: str = ""
-    target_runtime_minutes: int = 20
+    target_runtime_minutes: float = Field(default=4.5, ge=4.0, le=5.0)
     episode_tone: str = "dry anime comedy, fast-paced, sharp banter"
 
 class CharacterRef(BaseModel):
@@ -44,6 +44,7 @@ class SceneBeat(BaseModel):
     location: str
     lighting: str
     summary: str
+    target_duration_sec: float = Field(default=45.0, ge=5.0, le=120.0)
     dialogue: list[DialogueLine] = Field(default_factory=list)
 
 
@@ -57,7 +58,7 @@ class EpisodeScript(BaseModel):
 class ShotSpec(BaseModel):
     shot_id: str
     scene_id: str
-    duration_sec: float = Field(ge=1.5, le=6.0)
+    duration_sec: float = Field(ge=1.5, le=12.0)
     render_tier: Literal["workhorse", "hero"] = Field(
         default="workhorse",
         description="Use 'workhorse' (LTX-2.5) for dialogue/reactions, 'hero' (Wan 2.2) for heavy action/establishing cuts",
@@ -69,6 +70,8 @@ class ShotSpec(BaseModel):
     dialogue_text: str | None = None
     visual_prompt: str
     negative_prompt: str = ""
+    continue_previous_shot: bool = False
+    motion_prompt: str = "subtle natural movement, stable camera"
 
 
 class ShotList(BaseModel):

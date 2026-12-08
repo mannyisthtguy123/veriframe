@@ -54,19 +54,40 @@ async def _synthesize_shot_audio(
             "model": model_name,
             "input": shot.dialogue_text,
             "voice": shot.speaker_id,
+            "instruct": {
+                "caleb": (
+                    "Speak in English with a soft, youthful masculine delivery. "
+                    "Cold and exhausted, speaking quietly. Natural and understated, "
+                    "not an announcer. Keep words clear without exaggerated "
+                    "whispering or crying. Respect sentence pauses."
+                ),
+                "mara": (
+                    "Speak in English, warm but practical and alert. "
+                    "Natural conversational delivery, protective without melodrama."
+                ),
+                "silas": (
+                    "Speak in English with measured, restrained delivery. "
+                    "An experienced innkeeper negotiating carefully under pressure."
+                ),
+                "vance": (
+                    "Speak in English with calm authority and restrained menace. "
+                    "Deliberate and conversational, without shouting or theatrical growling."
+                ),
+            }.get(shot.speaker_id, "Natural, clear conversational delivery."),
             "reference_audio": voice_ref,
             "response_format": "wav",
         }
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=600.0) as client:
             resp = await client.post(f"{tts_url.rstrip('/')}/v1/audio/speech", json=payload)
             resp.raise_for_status()
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(resp.content)
 
-        # Pad spoken clip with 0.35s breathing room and clamp to animator limits (2.0s - 6.0s)
-        spoken_dur = get_wav_duration(out_path) + 0.35
-        final_dur = max(2.0, min(6.0, spoken_dur))
+        # Preserve speech and the planned hold. Never silently truncate a line.
+        final_dur = max(shot.duration_sec, get_wav_duration(out_path) + 0.35)
+        if final_dur > 12.0:
+            raise ValueError(f"{shot.shot_id}: dialogue needs {final_dur:.2f}s; split at a phrase boundary in the director.")
         shot.duration_sec = final_dur
         db.set_shot_audio(shot.shot_id, str(out_path), final_dur)
 
@@ -82,13 +103,10 @@ async def generate_episode_audio(
     audio_dir = Path(output_dir) / "audio"
     sem = asyncio.Semaphore(cfg.max_parallel_workers)
 
-    tasks = [
-        _synthesize_shot_audio(
+    for shot in shot_list.shots:
+        await _synthesize_shot_audio(
             sem, tts_url, cfg.models.tts, bible, shot, audio_dir, db
         )
-        for shot in shot_list.shots
-    ]
-    await asyncio.gather(*tasks)
 
     # Persist updated shot durations back to shot_list.json
     shot_list_path = Path(output_dir) / "shot_list.json"

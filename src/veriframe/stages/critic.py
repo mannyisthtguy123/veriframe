@@ -18,7 +18,13 @@ InpaintCallback = Callable[[Path, Path, str, float, int], Awaitable[Path]]
 SYSTEM_CRITIC = """You are an anime visual continuity and quality-control auditor.
 Inspect the candidate frame against the shot prompt, character descriptions, and any provided reference sheets or previous-shot exit frame.
 Rules:
-- Flag ONLY clear defects: extra/fused fingers or limbs (anatomy), wrong hair/eye/outfit colors or face drift (identity), background or lighting mismatch across consecutive shots (continuity), or melted textures/artifacts (artifact).
+- A distinct extra person that can be removed without changing the intended people is a LOCAL composition defect. Give a tight box covering that extra person and request background reconstruction there. Do not use a full-frame box for an isolated extra.
+- Reference images identify appearance, not camera position or pose. Do not invent identity mismatches for naturally occluded details.
+
+- Account for scene lighting: blue highlights on black hair under blue night lighting are not by themselves an identity defect.
+- Do not infer fused fingers merely because fingers are small or naturally occluded; report visible anatomical errors.
+- Each defect box must satisfy 0 <= x1 < x2 <= image width and 0 <= y1 < y2 <= image height.
+- Flag panel grids, duplicate views, wrong composition or missing requested action as global composition defects. Flag ONLY clear defects: extra/fused fingers or limbs (anatomy), wrong hair/eye/outfit colors or face drift (identity), background or lighting mismatch across consecutive shots (continuity), or melted textures/artifacts (artifact).
 - Set scope='local' when a defect can be fixed by inpainting a specific bounding box.
 - Set scope='global' ONLY when the entire framing, camera angle, or character layout is wrong.
 - For every defect, provide exact pixel coordinates [x1, y1, x2, y2] in bbox_2d and a concise, concrete repair_prompt describing what that region should look like.
@@ -44,19 +50,22 @@ class ContinuityPlan(BaseModel):
 
 def _clamp_bbox(bbox: list[int], width: int, height: int) -> list[int]:
     x1, y1, x2, y2 = bbox
-    lo_x, hi_x = max(0, min(x1, x2)), min(width, max(x1, x2))
-    lo_y, hi_y = max(0, min(y1, y2)), min(height, max(y1, y2))
-    if hi_x <= lo_x:
-        hi_x = min(width, lo_x + 16)
-    if hi_y <= lo_y:
-        hi_y = min(height, lo_y + 16)
-    return [lo_x, lo_y, hi_x, hi_y]
+    left, right = sorted((x1, x2))
+    top, bottom = sorted((y1, y2))
+    left, right = max(0, left), min(width, right)
+    top, bottom = max(0, top), min(height, bottom)
+    if right <= left or bottom <= top:
+        raise ValueError(
+            f"Critic returned an off-image defect box {bbox} "
+            f"for {width}x{height}; refusing an invalid repair mask."
+        )
+    return [left, top, right, bottom]
 
 
 def extract_last_frame(video_path: str | Path, out_image_path: str | Path) -> Path | None:
     """Extract the final rendered frame of a completed MP4 clip for chronological conditioning."""
     vp = Path(video_path)
-    if not vp.exists() or vp.stat().st_size < 10000:
+    if not vp.exists() or vp.stat().st_size == 0:
         return None
     cap = cv2.VideoCapture(str(vp))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -137,15 +146,16 @@ async def plan_next_shot_continuity(
         "Return valid ContinuityPlan JSON only."
     )
 
-    client = AsyncClient(host=cfg.ollama_url)
+    client = AsyncClient(host=cfg.ollama_url, timeout=300.0)
     kw = dict(
         model=cfg.models.critic_vlm,
+        keep_alive=0,
         messages=[
             {"role": "system", "content": "You are an anime continuity director. Return valid ContinuityPlan JSON only."},
             {"role": "user", "content": prompt, "images": images},
         ],
         format=ContinuityPlan.model_json_schema(),
-        options={"temperature": 0.15, "num_predict": 512},
+        options={"temperature": 0.15, "num_predict": 512, "num_ctx": 16384},
     )
     try:
         try:
@@ -284,7 +294,7 @@ def detect_temporal_spike_frames(
     ret, prev = cap.read()
     if not ret:
         cap.release()
-        return []
+        raise ValueError(f"Unreadable animated clip: {video_path}")
 
     prev_gray = cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY)
     magnitudes: list[float] = []
@@ -339,7 +349,13 @@ async def tier2_vlm_audit(
             if Path(ref_img).exists() and ref_img not in image_inputs:
                 image_inputs.append(ref_img)
                 ref_notes.append(
-                    f"Image {len(image_inputs)}: Labeled Episode 1 Cast Lineup Sheet ({ref_img}). Match character build and outfit to their labeled portrait."
+                    f"Image {len(image_inputs)}: Appearance reference associated with character {cid!r}. "
+                    f"Canonical description: {char.visual_description}. "
+                    "This may be a single-character frame or a shared cast sheet. "
+                    "For a shared sheet, use only the correctly labeled character. "
+                    "Do not transfer another person's features or copy reference pose, camera, or lighting. "
+                    "If the reference conflicts with the canonical description, report the conflict explicitly; "
+                    "do not invent replacement clothing or hairstyles."
                 )
 
     if prev_frame_path and Path(prev_frame_path).exists():
@@ -357,18 +373,19 @@ Image Dimensions: {width}x{height}
 
 Audit Image 1 and return a CriticReport JSON."""
 
-    client = AsyncClient(host=cfg.ollama_url)
+    client = AsyncClient(host=cfg.ollama_url, timeout=300.0)
     report: CriticReport | None = None
     for attempt in range(3):
         temp = 0.1 + (attempt * 0.15)
         chat_kwargs = dict(
             model=cfg.models.critic_vlm,
+        keep_alive=0,
             messages=[
                 {"role": "system", "content": SYSTEM_CRITIC},
                 {"role": "user", "content": prompt, "images": image_inputs},
             ],
             format=CriticReport.model_json_schema(),
-            options={"temperature": temp, "num_predict": 1024},
+            options={"temperature": temp, "num_predict": 1024, "num_ctx": 16384},
         )
         try:
             response = await client.chat(**chat_kwargs, think=False)
@@ -386,13 +403,39 @@ Audit Image 1 and return a CriticReport JSON."""
         if not raw:
             continue
         try:
-            report = CriticReport.model_validate_json(raw)
+            candidate_report = CriticReport.model_validate_json(raw)
+            for defect in candidate_report.defects:
+                x1, y1, x2, y2 = defect.bbox_2d
+                # Clip valid, overlapping boxes; reject empty/off-image boxes below.
+                if x1 < x2 and y1 < y2:
+                    x1, y1 = max(0, x1), max(0, y1)
+                    x2, y2 = min(width, x2), min(height, y2)
+                    defect.bbox_2d = [x1, y1, x2, y2]
+                if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+                    raise ValueError(
+                        f"Defect {defect.defect_id} has invalid box "
+                        f"{defect.bbox_2d}. Image 1 is {width}x{height} pixels. "
+                        f"Require 0 <= x1 < x2 <= {width} and "
+                        f"0 <= y1 < y2 <= {height}. "
+                        "Use coordinates of Image 1, not the reference images."
+                    )
+            report = candidate_report
             break
-        except Exception:
+        except ValueError as exc:
+            report = None
+            prompt += (
+                "\nYour previous report was invalid: " + str(exc) +
+                "\nReturn a complete corrected report. Reinspect Image 1. "
+                "Do not remove a real defect merely to make the report pass."
+            )
+            if attempt == 2:
+                raise RuntimeError(
+                    f"Critic report invalid after three attempts: {exc}"
+                ) from exc
             continue
 
     if report is None:
-        return CriticReport(passed=True, score=0.70, defects=[])
+        raise RuntimeError("Visual critic returned invalid JSON after three attempts; review required.")
 
     for d in report.defects:
         d.bbox_2d = _clamp_bbox(d.bbox_2d, width, height)
@@ -405,9 +448,10 @@ async def audit_frame(
     shot: ShotSpec,
     bible: ShowBible,
     prev_frame_path: str | Path | None = None,
+    check_palette: bool = True,
 ) -> CriticReport:
     """Run Tier 1 CV checks first; proceed to Tier 2 VLM only if Tier 1 passes."""
-    t1_ok, t1_defects = tier1_fast_check(frame_path, prev_frame_path=prev_frame_path)
+    t1_ok, t1_defects = tier1_fast_check(frame_path, prev_frame_path=prev_frame_path if check_palette else None)
     if not t1_ok:
         return CriticReport(passed=False, score=0.25, defects=t1_defects)
     return await tier2_vlm_audit(cfg, frame_path, shot, bible, prev_frame_path=prev_frame_path)
@@ -422,17 +466,18 @@ async def verify_and_repair_frame(
     work_dir: str | Path,
     inpaint_fn: InpaintCallback,
     prev_frame_path: str | Path | None = None,
+    check_palette: bool = True,
 ) -> tuple[Path, CriticReport]:
     """Closed-loop frame QA enforcing max 2 repair attempts per specific defect."""
     work_path = Path(work_dir)
     work_path.mkdir(parents=True, exist_ok=True)
 
     best_frame = Path(initial_frame_path)
-    report = await audit_frame(cfg, best_frame, shot, bible, prev_frame_path=prev_frame_path)
+    report = await audit_frame(cfg, best_frame, shot, bible, prev_frame_path=prev_frame_path, check_palette=check_palette)
     best_score = report.score
     db.promote_frame_if_better(shot.shot_id, str(best_frame), best_score)
 
-    if report.passed and best_score >= cfg.render.pass_score_threshold:
+    if report_passes(report, cfg.render.pass_score_threshold):
         db.set_shot_status(shot.shot_id, "keyframe_approved", unresolved_defects=[])
         return best_frame, report
 
@@ -465,7 +510,7 @@ async def verify_and_repair_frame(
             )
 
             recheck = await audit_frame(
-                cfg, candidate_path, shot, bible, prev_frame_path=prev_frame_path
+                cfg, candidate_path, shot, bible, prev_frame_path=prev_frame_path, check_palette=check_palette
             )
             still_present = any(d.defect_id == defect.defect_id for d in recheck.defects)
             cleared = not still_present
@@ -480,23 +525,26 @@ async def verify_and_repair_frame(
                 cleared=cleared,
             )
 
-            if recheck.score > best_score:
+            if (report_passes(recheck, cfg.render.pass_score_threshold)
+                    or recheck.score > best_score):
                 best_frame = Path(candidate_path)
                 best_score = recheck.score
                 report = recheck
                 db.promote_frame_if_better(shot.shot_id, str(best_frame), best_score)
 
-            if cleared:
+            if cleared and report is recheck:
                 resolved = True
                 break
 
         if not resolved:
             unresolved.append(defect.model_dump())
 
-    final_status = (
-        "keyframe_approved"
-        if not unresolved and best_score >= cfg.render.pass_score_threshold
-        else "keyframe_approved_with_warnings"
-    )
+    unresolved = [d.model_dump() for d in report.defects]
+    final_status = "keyframe_approved" if report_passes(report, cfg.render.pass_score_threshold) else "needs_review"
     db.set_shot_status(shot.shot_id, final_status, unresolved_defects=unresolved)
     return best_frame, report
+
+
+def report_passes(report: CriticReport, threshold: float) -> bool:
+    return (report.passed and report.score >= threshold
+            and not any(d.severity in {"moderate", "critical"} for d in report.defects))

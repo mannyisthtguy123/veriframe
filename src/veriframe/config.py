@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ModelConfig(BaseModel):
@@ -21,6 +21,11 @@ class RenderConfig(BaseModel):
     fps: int
     max_attempts_per_defect: int = 2
     pass_score_threshold: float = 0.85
+    min_episode_seconds: float = 240.0
+    max_episode_seconds: float = 300.0
+    keyframe_candidates: int = Field(default=2, ge=1, le=4)
+    segment_seconds: float = Field(default=6.0, ge=2.0, le=6.0)
+    release_comfy_memory: bool = True
 
 
 class RunPodConfig(BaseModel):

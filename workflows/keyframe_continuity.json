@@ -28,7 +28,7 @@
   "6": {
     "class_type": "CLIPTextEncode",
     "inputs": {
-      "text": "masterpiece, best quality, newest, 1990s anime screencap, __PROMPT__",
+      "text": "masterpiece, best quality, newest, anime screencap, __PROMPT__",
       "clip": ["2", 0]
     }
   },
